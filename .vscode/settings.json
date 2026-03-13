@@ -1,0 +1,19 @@
+{
+"verilog.linting.linter": "verilator",
+"verilog.linting.verilator.runAtFileLocation": true,
+"verilog.linting.verilator.includePath": [
+    "./hardware/rtl/compute/pe/multiplication",
+    "./hardware/rtl/compute/pe/pe",
+    "./hardware/rtl/compute/post_process",
+    "./hardware/rtl/compute/protocol",
+    "./hardware/rtl/compute/deskew",
+    "./hardware/rtl/compute/pooling",
+    "./hardware/rtl/include/"
+],
+"verilog.linting.verilator.arguments": "-Wno-UNOPTFLAT",
+"cSpell.words": [
+    "conv",
+    "memcbk"
+],
+
+}
