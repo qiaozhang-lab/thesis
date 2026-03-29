@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-11 21:42:50
- * @LastEditTime: 2026-03-13 21:10:30
+ * @LastEditTime: 2026-03-29 16:54:03
  * @LastEditors: Qiao Zhang
  * @Description: De-skew FIFOs for writeback alignment compensation
  *               which are located at the bottom of the systolic arrays.
@@ -14,7 +14,7 @@
 
 module deskew_fifo #(
     parameter int ARRAY_W = 16, // Number of columns (N)
-    parameter int DATA_W  = 8   // Output data width (INT8 after PPU Quantization)
+    parameter int DATA_W  = 32   // Output data width (INT32 after ACC)
 ) (
     input  logic                        clk_i,
     input  logic                        rst_async_n_i,
@@ -22,14 +22,14 @@ module deskew_fifo #(
     // --------------------------------------------------------
     // Skewed Inputs from Systolic Array Bottom (Wavefront)
     // --------------------------------------------------------
-    input  logic                        din_valid_i [ARRAY_W-1:0],
-    input  logic signed [DATA_W-1:0]    din_data_i  [ARRAY_W-1:0],
+    input  logic                        din_valid_i [ARRAY_W],
+    input  logic signed [DATA_W-1:0]    din_data_i  [ARRAY_W],
 
     // --------------------------------------------------------
     // Aligned Dense Vector Output (To Pooling Engine / L2 SRAM)
     // --------------------------------------------------------
     output logic                        dout_valid_o,
-    output logic signed [DATA_W-1:0]    dout_data_o [ARRAY_W-1:0]
+    output logic signed [DATA_W-1:0]    dout_data_o [ARRAY_W]
 );
 
     // ====================================================================
@@ -53,8 +53,8 @@ module deskew_fifo #(
             end
             else begin : gen_shift_registers
                 // Create Shift Register Arrays for data and valid signals
-                logic signed [DATA_W-1:0] sr_data  [DELAY_DEPTH-1:0];
-                logic                     sr_valid [DELAY_DEPTH-1:0];
+                logic signed [DATA_W-1:0]                   sr_data  [DELAY_DEPTH];
+                logic        [DELAY_DEPTH-1:0]              sr_valid ;
 
                 always_ff @(posedge clk_i or negedge rst_async_n_i) begin : shift_logic
                     if (!rst_async_n_i) begin
@@ -81,4 +81,4 @@ module deskew_fifo #(
         end
     endgenerate
 
-endmodule
+endmodule : deskew_fifo

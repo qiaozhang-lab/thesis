@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-13 21:15:52
- * @LastEditTime: 2026-03-13 22:39:33
+ * @LastEditTime: 2026-03-14 00:34:25
  * @LastEditors: Qiao Zhang
  * @Description: Testbench for deskew_fifo.sv
  * @FilePath: /thesis/hardware/sim/unit_tests/tb_deskew_fifo.sv
@@ -15,7 +15,7 @@ module tb_deskew_fifo;
     // 1. Parameters & Signals
     // ====================================================================
     localparam int ARRAY_W    = 16;
-    localparam int DATA_W     = 8;
+    localparam int DATA_W     = 32;
     localparam int CLK_PERIOD = 10;
     localparam int NUM_WAVES  = 4; // 连续排出 4 行特征图波前
 
@@ -78,7 +78,7 @@ module tb_deskew_fifo;
                     for (int w = 0; w < NUM_WAVES; w++) begin
                         din_valid[col] <= 1'b1;
                         // 数据特征：十位代表是第几波(Wave)，个位代表属于第几列(Col)
-                        din_data[col]  <= (w + 1) * 10 + col;
+                        din_data[col]  <= (w + 1) * 100 + col;
                         @(posedge clk);
                     end
 
@@ -113,7 +113,7 @@ module tb_deskew_fifo;
 
                 // 自动比对检查 (Self-Checking Logic)
                 for (int j = 0; j < ARRAY_W; j++) begin
-                    automatic int expected_val = waves_received * 10 + j;
+                    automatic int expected_val = waves_received * 100 + j;
                     if (dout_data[j] !== expected_val) begin
                         $error("  [FAIL] Column %0d mismatch! Expected %0d, Got %0d", j, expected_val, dout_data[j]);
                         $finish;

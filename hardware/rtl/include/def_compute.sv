@@ -1,9 +1,9 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-08 15:34:31
- * @LastEditTime: 2026-03-11 22:08:48
+ * @LastEditTime: 2026-03-15 20:01:30
  * @LastEditors: Qiao Zhang
- * @Description: Post process definitions(Data types, Constant, ...) in the post_process project
+ * @Description: Compute Unit definitions(Data types, Constant, ...) in the compute project
  * @FilePath: /thesis/hardware/rtl/include/def_compute.sv
  */
 

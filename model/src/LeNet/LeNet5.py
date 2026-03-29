@@ -1,10 +1,10 @@
 '''
  @Author: Qiao Zhang
  @Date: 2025-12-17 14:29:49
- @LastEditTime: 2025-12-18 20:08:20
+ @LastEditTime: 2026-03-29 12:00:22
  @LastEditors: Qiao Zhang
  @Description: Model a LeNet5 model
- @FilePath: /cnn/model/src/LeNet/LeNet5.py
+ @FilePath: /thesis/model/src/LeNet/LeNet5.py
 '''
 import torch
 import torch.nn as nn
@@ -54,7 +54,3 @@ class LeNet5(nn.Module):
         x = self.features(x)
         x = self.classifier(x)
         return x
-
-
-
-

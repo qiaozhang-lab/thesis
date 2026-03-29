@@ -8,12 +8,25 @@
     "./hardware/rtl/compute/protocol",
     "./hardware/rtl/compute/deskew",
     "./hardware/rtl/compute/pooling",
+    "./hardware/rtl/memory/agu",
+    "./hardware/rtl/memory/l1",
+    "./hardware/rtl/memory/l2",
     "./hardware/rtl/include/"
 ],
 "verilog.linting.verilator.arguments": "-Wno-UNOPTFLAT",
 "cSpell.words": [
+    "CNTS",
     "conv",
-    "memcbk"
+    "datapath",
+    "Datapaths",
+    "FWFT",
+    "ifmap",
+    "memcbk",
+    "ofmap",
+    "Psum",
+    "ptrs",
+    "waddr",
+    "wavefronts"
 ],
 
 }
