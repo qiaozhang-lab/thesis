@@ -1,9 +1,29 @@
+'''
+ @Author: Qiao Zhang (Updated for 16x16 Systolic Array)
+ @Date: 2026-03-30
+ @Description: 1. Load and Flatten Conv2 output (Pool2).
+               2. Export FC1/2/3 weights (128-bit) and bias (32-bit).
+               3. Run FC Golden Model simulation with PPU quantization (Shift 8).
+               4. Target Dir: ../../../hardware/rtl/init_files/fc
+'''
 import torch
 import torch.nn as nn
 import numpy as np
 import os
 
-# 定义你的模型结构以便加载权重
+# 配置
+SCALE_W = 128.0
+SCALE_B = 128.0 * 128.0
+QUANT_SHIFT = 8 # FC 层间量化右移位数
+
+# 路径配置
+CONV2_DIR = "../../../hardware/rtl/init_files/conv2"
+FC_DIR    = "../../../hardware/rtl/init_files/fc"
+CONV2_OFMAP_FILE = os.path.join(CONV2_DIR, "conv2_ofmap.hex")
+
+if not os.path.exists(FC_DIR):
+    os.makedirs(FC_DIR)
+
 class LeNet5(nn.Module):
     def __init__(self):
         super().__init__()
@@ -24,106 +44,134 @@ class LeNet5(nn.Module):
             nn.Linear(84, 10)
         )
 
-def quantize(tensor, scale_factor=1.0):
-    val = tensor * scale_factor
-    val = torch.clamp(torch.round(val), -128, 127)
-    return val.int().numpy()
+# ================= 辅助函数 =================
+def hex2signed(val, bits=8):
+    if val & (1 << (bits - 1)): val -= (1 << bits)
+    return val
 
-def write_linear_hex_file(filepath, data_array):
-    """
-    导出线性 Hex 文件 (每行 1 个字节)
-    data_array: numpy array or list of integers
-    """
-    # 展平数组 (Flatten)
-    flat_data = data_array.flatten()
+def to_hex(val, width):
+    mask = (1 << width) - 1
+    return f"{(int(val) & mask):0{width//4}x}"
 
-    with open(filepath, 'w') as f:
-        for val in flat_data:
-            # 确保是 8-bit (两位 Hex)
-            val = val & 0xFF
-            f.write(f"{val:02X}\n")
-    print(f"Exported: {filepath} (Count: {len(flat_data)})")
+def saturate_int8(val):
+    return max(min(int(val), 127), -128)
 
-def write_bias_file(filepath, data_list):
-    """
-    导出 Bias (每行 1 个 32-bit 数据)
-    """
-    with open(filepath, 'w') as f:
-        for val in data_list:
-            val = val & 0xFFFFFFFF
-            f.write(f"{val:08X}\n")
-    print(f"Exported: {filepath}")
+# ================= 数据转换逻辑 =================
+def load_and_flatten_conv2():
+    print("--- 1. Parsing Conv2 OFMap (Pool2) & Flattening ---")
+    # conv2_ofmap.hex 有 25 行，每行 16 个通道
+    # 建立 [16, 5, 5] 矩阵以便匹配 PyTorch Flatten 顺序
+    pool2_tensor = np.zeros((16, 5, 5), dtype=np.int32)
 
+    with open(CONV2_OFMAP_FILE, 'r') as f:
+        lines = [l.strip() for l in f if l.strip()]
+        for idx, line in enumerate(lines):
+            r, c = idx // 5, idx % 5
+            val = int(line, 16)
+            for ch in range(16):
+                byte = (val >> (ch * 8)) & 0xFF
+                pool2_tensor[ch, r, c] = hex2signed(byte, 8)
+
+    # PyTorch Flatten: 按 (C, H, W) 展平
+    flattened = pool2_tensor.flatten() # 长度 400
+
+    # 导出 fc1_ifmap.hex (供硬件测试激励使用)
+    # 格式：每行一个字节 (Int8 Hex)
+    with open(os.path.join(FC_DIR, "fc1_ifmap.hex"), 'w') as f:
+        for val in flattened:
+            f.write(to_hex(val, 8) + "\n")
+
+    print(f"   -> fc1_ifmap.hex generated (400 elements).")
+    return flattened
+
+def export_fc_and_sim(name, weight, bias, input_data, output_dir, has_relu=True):
+    """
+    导出 FC 权重/偏置，并计算 Golden 输出
+    weight: [Out_Feat, In_Feat]
+    """
+    out_feat, in_feat = weight.shape
+    num_groups = (out_feat + 15) // 16
+    total_out_padded = num_groups * 16
+
+    print(f"--- Processing {name.upper()} ({out_feat}x{in_feat}) ---")
+
+    # 1. 导出硬件权重 (128-bit packed)
+    weight_hex = []
+    np_w = np.zeros((total_out_padded, in_feat), dtype=np.int32)
+    for g in range(num_groups):
+        for i in range(in_feat):
+            line_val = 0
+            for k in range(16):
+                oc = g * 16 + k
+                if oc < out_feat:
+                    val_f = weight[oc, i].item()
+                    val_i = max(min(int(round(val_f * SCALE_W)), 127), -128)
+                    np_w[oc, i] = val_i
+                    line_val |= ((val_i & 0xFF) << (k * 8))
+            weight_hex.append(f"{line_val:032x}")
+    with open(os.path.join(output_dir, f"{name}_weights.hex"), 'w') as f:
+        f.write("\n".join(weight_hex))
+
+    # 2. 导出硬件偏置 (32-bit)
+    bias_hex = []
+    np_b = np.zeros(total_out_padded, dtype=np.int32)
+    for i in range(total_out_padded):
+        if i < out_feat:
+            val_i = int(round(bias[i].item() * SCALE_B))
+            np_b[i] = val_i
+            bias_hex.append(to_hex(val_i, 32))
+        else:
+            bias_hex.append("00000000")
+    with open(os.path.join(output_dir, f"{name}_bias.hex"), 'w') as f:
+        f.write("\n".join(bias_hex))
+
+    # 3. Golden Model 仿真 (Linear -> PPU)
+    # result = W * x + b
+    res = np.dot(np_w[:out_feat, :], input_data) + np_b[:out_feat]
+    if has_relu:
+        res = np.maximum(0, res)
+
+    # PPU 量化: 右移 8 位并饱和到 int8
+    res_quant = np.array([saturate_int8(v >> QUANT_SHIFT) for v in res], dtype=np.int8)
+
+    # 导出仿真结果 (fcX_ofmap.hex)
+    with open(os.path.join(output_dir, f"{name}_ofmap.hex"), 'w') as f:
+        for v in res_quant:
+            f.write(to_hex(v, 8) + "\n")
+
+    print(f"   -> {name}_weights.hex, {name}_bias.hex, {name}_ofmap.hex generated.")
+    return res_quant
+
+# ================= 主流程 =================
 def main():
-    # ======================================================
-    # 1. 路径自动定位
-    # ======================================================
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    weights_path = os.path.join(script_dir, "lenet_weights.pth")
-    output_dir = os.path.join(script_dir, "../../../hardware/rtl/init_files")
-    os.makedirs(output_dir, exist_ok=True)
-
-    print(f"Script Dir: {script_dir}")
-    print(f"Weights Path: {weights_path}")
-    print(f"Output Dir: {output_dir}")
-
-    # ======================================================
-    # 2. Load Model
-    # ======================================================
+    # 加载模型
     device = torch.device('cpu')
     model = LeNet5()
-    try:
-        try:
-            model.load_state_dict(torch.load(weights_path, map_location=device, weights_only=False))
-        except TypeError:
-            model.load_state_dict(torch.load(weights_path, map_location=device))
-        print("Model loaded successfully.")
-    except FileNotFoundError:
-        print(f"Error: File not found at {weights_path}")
-        return
+    weights_path = "../LeNet/lenet_weights.pth"
+    if os.path.exists(weights_path):
+        model.load_state_dict(torch.load(weights_path, map_location=device))
+        print(f"Loaded weights from {weights_path}")
+    else:
+        print("Warning: weights not found, using random.")
 
-    # ======================================================
-    # 3. Extract and Export (Linear Format)
-    # ======================================================
-    Q_SCALE = 64.0
+    # 1. 获取输入特征
+    fc1_in = load_and_flatten_conv2()
 
-    # --- FC1 (120, 400) ---
-    fc1_w = model.classifier[1].weight.data
-    fc1_b = model.classifier[1].bias.data
-    fc1_w_q = quantize(fc1_w, Q_SCALE)      # Shape: [120, 400]
-    fc1_b_q = quantize(fc1_b, Q_SCALE*Q_SCALE)
+    # 2. FC1 (120x400)
+    fc1_out = export_fc_and_sim("fc1", model.classifier[1].weight.data,
+                                model.classifier[1].bias.data, fc1_in, FC_DIR)
 
-    # 导出权重：PyTorch 默认是 [Out_Ch, In_Ch]
-    # 我们的硬件是按输出神经元并行/分批处理的，所以直接导出即可
-    # TB 会按顺序读取加载到 DRAM
-    write_linear_hex_file(os.path.join(output_dir, "fc1_weights.hex"), fc1_w_q)
-    write_bias_file(os.path.join(output_dir, "fc1_bias.hex"), fc1_b_q)
+    # 3. FC2 (84x120)
+    fc2_out = export_fc_and_sim("fc2", model.classifier[3].weight.data,
+                                model.classifier[3].bias.data, fc1_out, FC_DIR)
 
-    # --- FC2 (84, 120) ---
-    fc2_w = model.classifier[3].weight.data
-    fc2_b = model.classifier[3].bias.data
-    fc2_w_q = quantize(fc2_w, Q_SCALE)
-    fc2_b_q = quantize(fc2_b, Q_SCALE*Q_SCALE)
+    # 4. FC3 (10x84) - 通常最后一层没有 ReLU
+    fc3_out = export_fc_and_sim("fc3", model.classifier[5].weight.data,
+                                model.classifier[5].bias.data, fc2_out, FC_DIR, has_relu=False)
 
-    write_linear_hex_file(os.path.join(output_dir, "fc2_weights.hex"), fc2_w_q)
-    write_bias_file(os.path.join(output_dir, "fc2_bias.hex"), fc2_b_q)
-
-    # --- FC3 (10, 84) ---
-    fc3_w = model.classifier[5].weight.data
-    fc3_b = model.classifier[5].bias.data
-    fc3_w_q = quantize(fc3_w, Q_SCALE)
-    fc3_b_q = quantize(fc3_b, Q_SCALE*Q_SCALE)
-
-    # 注意：FC3 只有 10 个输出。
-    # 硬件一次处理 100 个，但有长度检查 (cnt < 10)，所以不会计算多余的。
-    # Testbench 会尝试读取 DRAM，只要 DRAM 里有这 10 行的数据即可。
-    # 不需要额外的 Padding，因为 TB 的 dram_fc3_weights 数组足够大，未初始化的部分默认为 0/X
-    # 只要前 10 个神经元的权重是对的就行。
-
-    write_linear_hex_file(os.path.join(output_dir, "fc3_weights.hex"), fc3_w_q)
-    write_bias_file(os.path.join(output_dir, "fc3_bias.hex"), fc3_b_q)
-
-    print("All FC weights exported successfully (Linear 8-bit format).")
+    # 特别导出最终预测结果 (FC3 最大的那个就是预测数字)
+    print(f"\nFinal Prediction: {np.argmax(fc3_out)}")
+    print(f"FC3 raw values: {fc3_out}")
 
 if __name__ == "__main__":
     main()

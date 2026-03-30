@@ -104,7 +104,14 @@ module csu_l1_sync_ctrl (
                                       end
                                   end
                               end
-            SWITCH          : if(conv_multi_win_done && l1_switch_done_i) state_next = DRAIN;
+            SWITCH          : begin
+                                    if(l1_switch_done_i)    begin// Note: Must has at least conv_multi_win_num_i times l1_switch_done_i
+                                        if(conv_multi_win_done)
+                                            state_next  =  DRAIN;
+                                        else
+                                            state_next  =  COMPUTE;
+                                    end
+                              end
             DRAIN           : if(compute_drain_done) state_next = WB;
             WB              : if(compute_wb_done_i) begin
                                   if(is_last_layer_compute_i) state_next = IDLE;
@@ -207,8 +214,8 @@ module csu_l1_sync_ctrl (
                 compute_drain_cnt      <= '0;   // [修复] 确保下一次 Drain 重新排液
             end
 
-            if (state_curr != SWITCH) begin
-                conv_multi_win_cnt     <= '0;
+            if (state_curr == DRAIN || state_curr == IDLE) begin
+                conv_multi_win_cnt <= '0;
             end
 
             // ----------------------------------------------------
@@ -242,8 +249,9 @@ module csu_l1_sync_ctrl (
                     end
                 end
                 SWITCH: begin
-                    conv_multi_win_cnt <= conv_multi_win_cnt + 8'd1;
-                end
+                        if(l1_switch_done_i)
+                            conv_multi_win_cnt <= conv_multi_win_cnt + 1'b1 ;
+                        end
                 DRAIN: begin
                     compute_drain_cnt  <= compute_drain_cnt + 8'd1;
                 end

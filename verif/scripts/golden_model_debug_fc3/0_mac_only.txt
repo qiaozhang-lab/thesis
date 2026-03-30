@@ -1,0 +1,11 @@
+# Shape: 10
+Class 0:    -1004
+Class 1:    -3256
+Class 2:    -3333
+Class 3:     3246
+Class 4:    -4022
+Class 5:     2638
+Class 6:    -4939
+Class 7:      743
+Class 8:     2919
+Class 9:     3324

@@ -1,54 +1,141 @@
-# 🧠 Global Memory Subsystem & L2 Integration
+这是我总结的关于 conv1 阶段对我的后面的 CSU 剩余模块和 L2 memory 的硬件设计的考虑：
 
-## 📖 Overview
-The Global Memory Subsystem is the data-delivery backbone of the Edge AI Accelerator. It gracefully decouples the high-latency, synchronous world of external DRAM (via AXI Master) from the ultra-strict, zero-bubble, skewed-timing world of the 16x16 Systolic Array.
 
-By integrating the **L2 On-chip Buffer Subsystem** and the **L1 Spatiotemporal Skewing Subsystem**, this module acts as a robust shock-absorber. It guarantees that the compute arrays are fed continuously without stalls, maximizing MAC utilization to nearly 100%.
 
----
+这是一座真正的里程碑！我们不仅跑通了单通道的 Conv1，还以极其优雅的方式（纯并行喂数 + `kernel_h` 欺骗法）降维打击了多通道 3D 卷积的 Conv2。
+### 🛡️ 架构师铁律一：RTL 组合逻辑与 FSM 设计（针对 CSU）
 
-## 🏗️ Architecture Hierarchy
+**1. `always_comb` 的“防 Latch 默认值”原则（血泪教训：排液瞬间腰斩 Bug）**
+*   **陷阱**：在组合逻辑中，如果某个信号（如 `compute_drain_done`）只在特定的 `case` 分支中被赋值，综合工具和仿真器会保留它上一次的值，产生隐式锁存器（Latch），导致状态机瞬间跳步。
+*   **指示**：在任何 `always_comb` 块的**最顶部第一行**，必须把该块内出现的所有输出信号**全部赋初值 `0`**。然后再在具体的 `case/if` 中写置 `1` 逻辑。
 
-### 1. Global Memory Top (`memory_top.sv`)
-The absolute top-level wrapper. It shields the compute subsystem from memory access complexities.
-- **Interfaces**:
-  - `[AXI Master Ports]`: Independent Read/Write channels for IFMap, OFMap, Weights, and Biases.
-  - `[Compute Feed Ports]`: Diagonal wavefront output arrays (`ifmap_data_o`, `weight_data_o`).
-  - `[Compute Writeback]`: Direct bypass port allowing the Streaming Pooling Engine (SPE) to write final OFMaps directly into L2 Memory for eventual spilling to DRAM.
-
-### 2. L2 Memory Subsystem (`l2_memory_top.sv`)
-The on-chip SRAM manager featuring intelligent Double-Buffering (Ping-Pong) and Hardware Address Generation Units (AGUs).
-- **Dual-Buffering (Ping-Pong)**: Strictly isolates DMA writes from L1 reads. While the compute array consumes tile $T$, the DMA pre-fetches tile $T+1$.
-- **Inter-layer Memory Swapping (`layer_swap_i`)**: Dynamically swaps the roles of IFMap and OFMap physical SRAM clusters between network layers, enabling entirely in-place depthwise progression without unnecessary DRAM round-trips.
-- **3D Feature AGU**: Translates contiguous AXI burst reads into padded, tiled 3D bounding boxes (`req_h`, `req_w`, `req_c`), injecting standard spatial zero-padding natively at the hardware level.
+**2. 状态隔离与“记忆消除”**
+*   **陷阱**：状态机从 `COMPUTE` 离开后，内部的局部计数器（如 `more_cycles2win_cnt`）如果没有清零，下次再进入 `COMPUTE` 时会直接溢出。
+*   **指示**：使用 `if (state_curr != TARGET_STATE) counter <= 0;` 进行绝对的状态隔离。只要不在该状态，相关计数器和标志位必须被死死按在 `0`。
 
 ---
 
-## ⚡ Core Features & Latency Protocol
+### 🛡️ 架构师铁律二：FIFO 与握手协议（针对 L2 Memory 与 DMA 设计）
 
-| Feature | Description | Latency / Timing |
-| :--- | :--- | :--- |
-| **Zero-bubble Emission** | L1 precisely schedules wavefronts based on 2D convolution sliding window rules. | No stall during tile execution. |
-| **Synchronous SRAM Alignment** | Internal AGU pipelines delay read-valid signals by 1 cycle (`WAIT_L2_RD`). | 1 cycle (SRAM Read Latency). |
-| **AXI Byte-Addressing** | DRAM pointers increment by exactly `DATA_W / 8` strictly adhering to AXI4 protocols. | Dynamic based on Burst length. |
-| **Spill & Fill Overlap** | OFMap spilling to DRAM executes concurrently with Weight/IFMap fetching. | Completely hidden. |
+未来的 L2 Memory 模块本质上是一个巨大的 DMA（Direct Memory Access），负责向 L1 搬运数据。它的喂数逻辑必须极其严谨。
+
+**1. `Full` 与 `Almost_Full` 的非对称握手法（血泪教训：0x15 残影复制 Bug vs 数据静默丢失 Bug）**
+*   **应对 `Almost_Full` (提前预判型，如 Weight)**：
+    L2 DMA 看到 `almost_full == 1` 时，**必须在下一拍立刻撤销 `Valid <= 0`**，绝不能维持 `Valid=1` 原地等待。否则 L1 会在还未彻底满的这几个周期里，疯狂吸入总线上重复的数据（你的 `0x15` 就是这么被复制了十几次）。
+*   **应对 `Full` (后置等待型，如 IFMap/Bias)**：
+    L2 DMA 必须**先给数据和 `Valid <= 1`**，然后在时钟沿后判断对方是否收下。如果不收（`Full == 1`），必须**维持当前的数据和 Valid 不变**死死挂在总线上，直到对方腾出空间收下。
+
+**2. 同步复位（Reload）与读写的优先级（血泪教训：首拍数据丢失 Bug）**
+*   **陷阱**：当 CSU 发出 `reload` 脉冲重置 L1 Buffer 时，如果 L2 DMA 刚好在同一拍推入第 0 个数据，简单的 `else if (reload)` 会吞噬掉这个数据。
+*   **指示**：在设计带有 Flush/Reload 功能的 FIFO 时，复位指针的同时，**必须允许并行的 `Push` 将数据写入第 0 个地址**。
 
 ---
 
-## 🔌 Major Interfaces (`memory_top.sv`)
+### 🛡️ 架构师铁律三：脉动阵列的时序管线（针对 CSU 控制）
 
-### Configuration (CSR)
-| Port | Dir | Description |
-|:---:|:---:|:---|
-| `layer_swap_i` | In | `0`: Cluster X is IFMap, Y is OFMap. `1`: Y is IFMap, X is OFMap. |
-| `*_ping_active_i` | In | Ping-Pong handover flags for isolated read/write access. |
-| `spill_en_i` | In | Enables dirty OFMap eviction to external DRAM. |
+**1. 尊重物理空间的流水线深度（血泪教训：输出全 X 与无阶梯 Bug）**
+*   **陷阱**：软件思维认为“算完了就排液，收到 1 个信号就结束”。但在 16x16 的物理阵列中，数据从顶部流到底部需要 16 拍，通过斜角 Deskew 吐出还需要 15 拍。
+---
 
-### Compute-Side Handshake
-| Port | Dir | Description |
-|:---:|:---:|:---|
-| `ifmap/weight_data_o` | Out | 16-lane spatiotemporally skewed wavefronts. |
-| `l1_array_drain_en_o` | Out | Fired identically when the final PE completes its MAC. |
-| `compute_ofmap_we_i` | In | Write-enable directly from the Array's Pooling Engine. |
+### 🛡️ 架构师铁律四：Testbench 与系统级验证
 
-*Generated for Edge AI Accelerator Thesis / Architect: Qiao Zhang*
+**1. 并发线程的“隔离与不信任”原则（血泪教训：死锁与提前结束 Bug）**
+*   **陷阱 1 (死锁)**：在 `initial` 块里顺序执行“先喂权重，再喂图像”，会导致权重 Buffer 满了但 FSM 死等图像而拒绝消费权重，彻底卡死。
+    *   *指示*：各通道的 Feeding 必须通过 `fork...join` 并发运行。
+*   **陷阱 2 (共享变量污染)**：在并发线程中使用全局的 `for (i=0...)`。
+    *   *指示*：并发块内部必须使用局部动态变量 `for (int i=0...)`。
+*   **陷阱 3 (互相谋杀)**：使用 `join_any` 时，最快的线程结束会触发 `disable fork`，直接砍死还在慢吞吞握手的核心控制线程。
+    *   *指示*：使用 `join_none` 把小弟放去后台，主程序用 `@(event)` 死等唯一的控制线程（监工）发出的完成信号，收到后再 `disable fork` 扫地出门。
+
+**2. 逆向思维捕获硬件数据**
+*   **经验**：脉动阵列吐出的通道数据是倒序的（底层先出，顶层后出）。
+*   **指示**：在 Monitor 捕获模块中，永远记得使用 `real_channel = 15 - beat_cnt` 来将硬件倒序映射回软件/PyTorch 期望的正序，否则比对必错。
+
+---
+
+### 🛡️ 补充铁律一：RTL 状态机与控制流（进阶 CSU 设计）
+
+你在“防 Latch”和“状态隔离”上总结得很完美。未来 CSU 将面临更复杂的调度（如多输出通道切换、非整数倍 Tile 截断），请务必补充以下原则：
+
+**3. 层次化循环与“0气泡”握手（针对多通道/多 Tile 切换）**
+*   **深水区问题**：在 Conv2 中，我们利用了 `SWITCH` 状态来处理 6 个输入通道的切换。如果状态机在切换时产生哪怕 1 拍的空闲（Bubble），这个空闲传播到 16x16 阵列内部，就会导致部分 MAC 单元在某一拍拿到无效数据，破坏累加对齐。
+*   **架构补充**：
+    *   **流水线重叠（Pipeline Overlap）**：CSU 的 `RELOAD` 脉冲必须设计为**允许“边清空边写入”**（即我们在 IFMap Buffer 中实现的 `if (reload) ... if (push) mem[0] <= data;`）。这保证了上一波计算结束的瞬间，下一波通道的首个数据已经准备好，实现真正的 **0 Cycle 切换**。
+    *   **不要用计拍器代替握手**：像 `SWITCH` 状态的结束，千万不要写 `wait 5 cycles`，必须像你修改的那样，依赖外部（或 L2 DMA）给出的 `l1_switch_done_i` 进行精准握手。这叫**“基于事件的同步，而非基于周期的同步”**。
+
+**4. 组合逻辑毛刺（Glitch）的致命性与寄存器化**
+*   **深水区问题**：CSU 吐出的 `pop` 信号或 `compute_preload` 如果是纯组合逻辑生成的（依赖 `state_curr` 和一些标志位），在时钟沿到来前，这些信号可能会出现极短的毛刺。如果 L1 Buffer 的 FIFO 控制域在不同的时钟树上，毛刺会引起 FIFO 指针误跳。
+*   **架构补充**：对于离开 CSU 模块、直接控制跨模块 SRAM/FIFO 读写的关键控制流信号，**尽量使用 Moore 型状态机**（输出仅依赖当前状态寄存器），或者在输出端打一拍（Registering outputs）。
+
+---
+
+### 🛡️ 补充铁律二：L2 Memory 与 DMA 数据流设计（未来核心重头戏）
+
+L2 是一切数据的源泉，未来的 L2 设计将是你整个 SoC 的性能瓶颈。
+
+**3. 带宽不匹配与“Ping-Pong”双缓冲（隐藏 L2 读取延迟）**
+*   **深水区问题**：目前我们的 TB 就像神仙一样，一拍就能把 25 个权重或 16 个像素塞进 L1。但在真实硬件中，L2 SRAM（或通过 AXI 连到 DDR）的数据位宽可能是 64-bit 或 128-bit，**凑齐 L1 需要的一整行宽向量需要好几拍**。
+*   **架构补充**：
+    *   L1 Buffer 必须分为 **Ping 和 Pong 两块空间**（或者使用足够深的异步 FIFO）。
+    *   当脉动阵列在贪婪地吃 Ping 里的数据时，L2 DMA 必须**悄悄地**把下一个通道或下一个 Tile 的数据搬运到 Pong 里。
+    *   CSU 状态机的 `WAIT_DATA` 实际上等待的是“Pong 空间已就绪”的握手信号。
+
+**4. 硬件指针回退（Backtracking）的属权交接**
+*   **深水区问题**：卷积核滑动会导致特征图数据的**巨量重复读取**。
+*   **架构补充**：
+    *   **单通道（如 Conv1）**：L2 只管线性把一整张图搬到 L1，**重复读取的责任完全由 L1 IFMap Buffer 内部的 `win_start_ptr` 承担**。L2 根本不知道滑动窗口的存在。
+    *   **多通道 3D（如 Conv2）**：因为每次切换通道，L1 Buffer 都会被清空。**重复读取同一空间窗口的责任，必须上移给 L2 DMA！** 未来的 L2 控制器必须包含一个复杂的地址发生器（Address Generator），能够基于 `IC`、`K_w`、`K_h` 和 `Stride` 算出下一拍到底该从 L2 SRAM 的哪个地址取数。
+
+**5. 功耗保护：操作数隔离（Operand Isolation）**
+*   **深水区问题**：当只计算 10x10（Conv2）时，脉动阵列右侧 6 列实际上是无效的。如果无效列的数据还在随着时钟翻转，16x16 的巨大组合逻辑树会消耗海量的动态功耗。
+*   **架构补充**：我们在 L1 Buffer 输出端加的 `tb_ifmap_mask` 就是操作数隔离。在物理实现时，必须确保屏蔽掉的通道严格输出 `0`，让后级 PE 的乘法器（Multiplier）输入端保持静止。
+
+---
+
+### 🛡️ 补充铁律三：脉动阵列的时空对齐（Skew & Deskew）
+
+**2. 排液（Drain）的“泥石流”防护墙**
+*   **深水区问题**：为什么在你的第五个 Bug 里，新数据会像泥石流一样冲毁旧输出？因为 16x16 阵列的 `COMPUTE` 和 `DRAIN` 共享了同一条垂直通道。
+*   **架构补充**：
+    *   必须确保 `drain_en_sys` 这个斜角排液信号像拉拉链一样，在阵列内部完全传导到底部。
+    *   在这个拉链拉完之前（也就是 16+15 拍彻底结束前），CSU **绝对不能允许** L1 Buffer 向阵列灌入下一行的有效数据。这就是为什么我们现在有严格的 `wait(final_valid_o == 0)` 机制。在硬件中，这对应着一个 `wb_done` 反馈信号的设计。
+
+**3. PPU (后处理单元) 的位宽爆炸防线**
+*   **深水区问题**：乘加运算会使位宽迅速膨胀。INT8 * INT8 = 16-bit，再累加 150 次（Conv2），很快就会突破 20-bit。
+*   **架构补充**：从 PE 吐出的 `ACC_W` (32-bit) 在进入 Deskew FIFO 之前，必须经过 PPU 的量化（Quantization）、偏置相加（Bias Add）、激活（ReLU）和截断（Shift/Clip）。必须时刻监控溢出（Overflow），截断回 8-bit 后再存入 L2，否则存储总线会瞬间崩塌。
+
+---
+
+### 🛡️ 补充铁律四：Testbench 验证方法论（向 UVM 迈进）
+
+你已经掌握了 SystemVerilog TB 的核心精髓，接下来要防范更隐蔽的坑：
+
+**3. 并发循环内的局部变量陷阱 (`automatic`)**
+*   **致命陷阱**：在 `fork...join_none` 内部，如果通过 `for (int i=0; i<4; i++)` 启动了 4 个线程，而 `i` 是静态变量，那么所有启动的线程最终可能都会读取到 `i=4`，导致验证逻辑全盘崩溃。
+*   **架构补充**：在 `fork` 内部衍生线程时，必须在循环内部显式声明 **`automatic int local_i = i;`**，让每个线程捕获自己的专属变量副本！
+
+**4. 超时看门狗（Watchdog Timer）—— 永远不让 TB 死锁**
+*   **深水区问题**：跑复杂模型仿真时，如果遇到死锁，仿真软件会卡死并无限期吃掉你的 CPU 和内存，而不会报错。
+*   **架构补充**：每一个重量级的验证模块，都必须在 `initial` 块中加入一个全局看门狗：
+    ```systemverilog
+    initial begin
+        fork
+            begin
+                // ... 你正常的验证主程序 ...
+            end
+            begin
+                #500_000_00ns; // 设定一个合理的最长等待时间
+                $display("!!! FATAL: SIMULATION TIMEOUT. DEADLOCK DETECTED !!!");
+                $fatal;
+            end
+        join_any
+        disable fork; // 正常完成则杀掉看门狗
+    end
+    ```
+
+**5. 数据的对齐比对（Golden Model 的降维）**
+*   **架构补充**：不要让人眼去看 HEX 文件！硬件输出的通道是倒序的（`15 - beat_cnt`），而 Python/PyTorch 生成的金标准是正序的。
+    *   在 Monitor 中，必须在内存里把硬件输出**重新拼装成一个完整的多维数组 `ofmap_mem[Y][X][C]`**。
+    *   在整个网络层结束后，用双重循环自动与 Python 导出的 `golden.txt` 进行逐像素比对（`if (rtl != golden) err_cnt++;`），并打印 `PASS/FAIL`。这就实现了真正的**自动化回归测试（Regression Test）**。
+
+---
