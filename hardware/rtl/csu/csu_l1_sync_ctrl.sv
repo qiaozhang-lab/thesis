@@ -128,6 +128,7 @@ module csu_l1_sync_ctrl (
         compute_win_done_o  = 1'b0;
         compute_drain_o     = 1'b0;
         fc_cycles_done      = 1'b0;
+        compute_drain_done  = 1'b0;
 
         case (state_curr)
             RELOAD: begin
@@ -175,6 +176,9 @@ module csu_l1_sync_ctrl (
         endcase
     end
 
+    // ====================================================================
+    // FSM 时序逻辑与计数器管理 (具备多行循环自动清零能力)
+    // ====================================================================
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
             preload_wait_cnt       <= '0;
@@ -186,24 +190,43 @@ module csu_l1_sync_ctrl (
             compute_drain_cnt      <= '0;
             next_ifmap_pop         <= 1'b1;
         end else begin
+            // ----------------------------------------------------
+            // 【核心修复】状态隔离：只要不在对应状态，立刻清零残留状态
+            // ----------------------------------------------------
             if (state_curr != COMPUTE) begin
                 more_cycles2win_cnt    <= '0;
                 conv_win_has_fed_latch <= 1'b0;
+                next_ifmap_pop         <= 1'b1; //[修复] 确保下一次计算首拍必定 Pop
             end
 
+            if (state_curr != PRELOAD_PULSE) begin
+                preload_wait_cnt       <= '0;   // [修复] 确保下一次 Preload 重新计数
+            end
+
+            if (state_curr != DRAIN) begin
+                compute_drain_cnt      <= '0;   // [修复] 确保下一次 Drain 重新排液
+            end
+
+            if (state_curr != SWITCH) begin
+                conv_multi_win_cnt     <= '0;
+            end
+
+            // ----------------------------------------------------
+            // 正常状态累加逻辑
+            // ----------------------------------------------------
             case (state_curr)
                 IDLE: begin
-                    busy_o             <= 1'b0;
-                    preload_wait_cnt   <= '0;
-                    compute_drain_cnt  <= '0;
-                    conv_multi_win_cnt <= '0;
+                    busy_o <= 1'b0;
                 end
                 RELOAD: begin
-                    busy_o         <= 1'b1;
-                    next_ifmap_pop <= 1'b1;
+                    busy_o <= 1'b1;
                 end
-                WAIT_DATA:     busy_o <= 1'b1;
-                PRELOAD_PULSE: preload_wait_cnt <= preload_wait_cnt + 8'd1;
+                WAIT_DATA: begin
+                    busy_o <= 1'b1;
+                end
+                PRELOAD_PULSE: begin
+                    preload_wait_cnt <= preload_wait_cnt + 8'd1;
+                end
                 COMPUTE: begin
                     if (!fc_mode_i) begin
                         if (conv_win_has_fed_i || conv_win_has_fed_latch) begin
@@ -218,8 +241,13 @@ module csu_l1_sync_ctrl (
                             fc_cycles_cnt <= fc_cycles_cnt + 1'b1;
                     end
                 end
-                SWITCH: conv_multi_win_cnt <= conv_multi_win_cnt + 8'd1;
-                DRAIN:  compute_drain_cnt  <= compute_drain_cnt + 8'd1;
+                SWITCH: begin
+                    conv_multi_win_cnt <= conv_multi_win_cnt + 8'd1;
+                end
+                DRAIN: begin
+                    compute_drain_cnt  <= compute_drain_cnt + 8'd1;
+                end
+                default: ;
             endcase
         end
     end

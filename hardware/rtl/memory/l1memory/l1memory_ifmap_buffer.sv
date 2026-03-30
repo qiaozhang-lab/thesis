@@ -110,61 +110,46 @@ module l1memory_ifmap_buffer #(
             wr_ptr        <= '0;
             rd_ptr        <= '0;
             win_start_ptr <= '0;
-        end else if (reload_i) begin
-            // Synchronous flush (used when moving to a completely new tile/layer)
-            wr_ptr        <= '0;
-            rd_ptr        <= '0;
-            win_start_ptr <= '0;
-        end else begin : normal_ptr_rw
-
-            // ----------------------------------------------------------------
-            // 1. Write Data (Producer)
-            // ----------------------------------------------------------------
-            if (push) begin : write_data_ptr
-                for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
-                    if (l2_ifmap_we_i[i]) mems[wr_ptr[L1_IFMAP_AW-1:0]][i] <= l2_ifmap_data_i[i];
-                    else                  mems[wr_ptr[L1_IFMAP_AW-1:0]][i] <= '0; // Operand isolation at write
-                end
-                wr_ptr <= wr_ptr + 1'b1;
-            end : write_data_ptr
-
-            // ----------------------------------------------------------------
-            // 2. Read & Backtrack Logic (Consumer)
-            // ----------------------------------------------------------------
-            if (!fc_mode_i) begin : conv_rd_ptr
-                // CONVOLUTION MODE
-                if (conv_win_has_fed_o) begin
-                    // An entire KxK window has been fed into the compute array.
-                    if (!is_multi_input_channels_i) begin
-                        // Single-channel spatial sliding:
-                        // To slide the window down by 1 row, we must BACKTRACK the read
-                        // pointer to (start_of_last_window + 1).
-                        win_start_ptr <= win_start_ptr + 1'b1;
-                        rd_ptr        <= win_start_ptr + 1'b1;
-                    end else begin
-                        // Multi-channel accumulation (e.g., Input Channel > 1):
-                        // We do NOT backtrack spatially because we need to switch to
-                        // the next channel's feature map at the current spatial coordinate.
-                        // Note: `win_start_ptr` is ignored here and must be cleared by `reload_i` later.
-                        if (pop_fifo) rd_ptr <= rd_ptr + 1'b1;
+        end else begin
+            // 剥离 Reload 与 Push 的绝对互斥，允许 Reload 当拍进行首个有效数据的抓取
+            if (reload_i) begin
+                win_start_ptr <= '0;
+                rd_ptr        <= '0;
+                if (push) begin
+                    for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
+                        mems[0][i] <= l2_ifmap_we_i[i] ? l2_ifmap_data_i[i] : '0;
                     end
-                end else if (pop_fifo) begin
-                    // Normal row progression within the KxK window
-                    rd_ptr <= rd_ptr + 1'b1;
+                    wr_ptr <= (L1_IFMAP_AW+1)'(1); // 复位同时写入首个数据
+                end else begin
+                    wr_ptr <= '0;
                 end
-            end : conv_rd_ptr
-
-            else begin : fc_rd_ptr
-                // FULLY CONNECTED MODE
-                // FC layers have no spatial sliding window (K=1x1). It acts as a
-                // straightforward 1D FIFO. Both read and anchor pointers move together.
-                if (pop_fifo) begin
-                    rd_ptr        <= rd_ptr + 1'b1;
-                    win_start_ptr <= win_start_ptr + 1'b1;
+            end else begin
+                if (push) begin
+                    for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
+                        mems[wr_ptr[L1_IFMAP_AW-1:0]][i] <= l2_ifmap_we_i[i] ? l2_ifmap_data_i[i] : '0;
+                    end
+                    wr_ptr <= wr_ptr + 1'b1;
                 end
-            end : fc_rd_ptr
 
-        end : normal_ptr_rw
+                if (!fc_mode_i) begin
+                    if (conv_win_has_fed_o) begin
+                        if (!is_multi_input_channels_i) begin
+                            win_start_ptr <= win_start_ptr + 1'b1;
+                            rd_ptr        <= win_start_ptr + 1'b1;
+                        end else begin
+                            if (pop_fifo) rd_ptr <= rd_ptr + 1'b1;
+                        end
+                    end else if (pop_fifo) begin
+                        rd_ptr <= rd_ptr + 1'b1;
+                    end
+                end else begin
+                    if (pop_fifo) begin
+                        rd_ptr        <= rd_ptr + 1'b1;
+                        win_start_ptr <= win_start_ptr + 1'b1;
+                    end
+                end
+            end
+        end
     end : fifo_pointers
 
     // FWFT Output: Asynchronously expose the memory array output based on current rd_ptr.

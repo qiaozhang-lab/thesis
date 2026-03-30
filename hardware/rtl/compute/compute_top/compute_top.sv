@@ -28,9 +28,9 @@ module compute_top #(
     input  logic                                drain_en_i                      ,
 
     input  logic                                preload_i                       ,
-    input  logic signed[ACC_W-1:0]              bias_i [ARRAY_H]                ,
+    input  logic signed [ACC_W-1:0]             bias_i [ARRAY_H]                ,
     input  logic                                din_west_valid_i[ARRAY_H]       ,
-    input  logic signed[INT_W-1:0]             din_west_data_i [ARRAY_H]       ,
+    input  logic signed [INT_W-1:0]             din_west_data_i [ARRAY_H]       ,
     output logic                                din_west_ready_o [ARRAY_H]      ,
 
     input  logic                                din_north_valid_i [ARRAY_W]     ,

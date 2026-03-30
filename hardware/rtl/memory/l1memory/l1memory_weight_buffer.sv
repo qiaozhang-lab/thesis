@@ -34,9 +34,9 @@ module l1memory_weight_buffer (
     localparam logic[$clog2(L1_WEIGHT_DEPTH):0] FIFO_UPPER_LINE = ($clog2(L1_WEIGHT_DEPTH)+1)'(L1_WEIGHT_DEPTH - 2);
 
     logic signed [INT_W-1:0]            mems [L1_WEIGHT_DEPTH][L1_WEIGHT_WIDTH];
-    logic[$clog2(L1_WEIGHT_DEPTH)-1:0] wr_ptr;
-    logic[$clog2(L1_WEIGHT_DEPTH)-1:0] rd_ptr;
-    logic[$clog2(L1_WEIGHT_DEPTH):0]   fifo_cnt;
+    logic[L1_WEIGHT_AW-1:0] wr_ptr;
+    logic[L1_WEIGHT_AW-1:0] rd_ptr;
+    logic[L1_WEIGHT_AW:0]   fifo_cnt;
 
     logic push;
     logic pop;
@@ -52,27 +52,35 @@ module l1memory_weight_buffer (
             wr_ptr   <= '0;
             rd_ptr   <= '0;
             fifo_cnt <= '0;
-        end else if (reload_i) begin
-            wr_ptr   <= '0;
-            rd_ptr   <= '0;
-            fifo_cnt <= '0;
         end else begin
-            if (push) begin : write_data
-                for (int i = 0; i < L1_WEIGHT_WIDTH; i++) begin
-                    if (l2_weight_we_i[i]) mems[wr_ptr][i] <= l2_weight_data_i[i];
-                    else mems[wr_ptr][i] <= '0;
+            if (reload_i) begin
+                rd_ptr   <= '0;
+                if (push) begin
+                    for (int i = 0; i < L1_WEIGHT_WIDTH; i++) begin
+                        mems[0][i] <= l2_weight_we_i[i] ? l2_weight_data_i[i] : '0;
+                    end
+                    wr_ptr   <= 1'b1;
+                    fifo_cnt <= 1'b1;
+                end else begin
+                    wr_ptr   <= '0;
+                    fifo_cnt <= '0;
                 end
-                if (wr_ptr == (L1_WEIGHT_DEPTH - 1)) wr_ptr <= '0;
-                else wr_ptr <= wr_ptr + 1'b1;
-            end : write_data
+            end else begin
+                // 原有正常读写及 fifo_cnt 更新逻辑保持不变
+                if (push) begin
+                    for (int i = 0; i < L1_WEIGHT_WIDTH; i++) begin
+                        mems[wr_ptr][i] <= l2_weight_we_i[i] ? l2_weight_data_i[i] : '0;
+                    end
+                    wr_ptr <= (wr_ptr == (L1_WEIGHT_DEPTH - 1)) ? '0 : wr_ptr + 1'b1;
+                end
 
-            if (pop) begin : read_data
-                if (rd_ptr == (L1_WEIGHT_DEPTH - 1)) rd_ptr <= '0;
-                else rd_ptr <= rd_ptr + 1'b1;
-            end : read_data
+                if (pop) begin
+                    rd_ptr <= (rd_ptr == (L1_WEIGHT_DEPTH - 1)) ? '0 : rd_ptr + 1'b1;
+                end
 
-            if (push && !pop) fifo_cnt <= fifo_cnt + 1'b1;
-            else if (!push && pop) fifo_cnt <= fifo_cnt - 1'b1;
+                if (push && !pop) fifo_cnt <= fifo_cnt + 1'b1;
+                else if (!push && pop) fifo_cnt <= fifo_cnt - 1'b1;
+            end
         end
     end : fifo_logic
 
