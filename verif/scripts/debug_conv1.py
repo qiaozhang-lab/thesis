@@ -9,7 +9,7 @@ KERNEL_SIZE = 5
 OUT_CHANNELS = 6   # Conv1 输出 6 个通道
 
 # 文件路径
-RTL_DIR = "../../hardware/rtl/init_files"
+RTL_DIR = "../../hardware/rtl/init_files/conv1"
 WEIGHTS_FILE = os.path.join(RTL_DIR, "conv1_weights.hex")
 BIAS_FILE    = os.path.join(RTL_DIR, "conv1_bias.hex")
 IMAGE_FILE   = os.path.join(RTL_DIR, "input_image.hex")

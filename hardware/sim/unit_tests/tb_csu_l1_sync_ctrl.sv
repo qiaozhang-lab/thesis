@@ -164,9 +164,9 @@ module tb_csu_l1_sync_ctrl;
         is_multi_input_channels_i = 0; is_last_layer_compute_i = 0; l1_switch_done_i = 1;
         l2_bias_valid = 0; l2_weight_valid = 0; l2_ifmap_valid = 0;
 
-        $readmemh("../../hardware/rtl/init_files/input_image.hex", host_image);
-        $readmemh("../../hardware/rtl/init_files/conv1_weights.hex", host_weights);
-        $readmemh("../../hardware/rtl/init_files/conv1_bias.hex", host_bias);
+        $readmemh("../../hardware/rtl/init_files/conv1/input_image.hex", host_image);
+        $readmemh("../../hardware/rtl/init_files/conv1/conv1_weights.hex", host_weights);
+        $readmemh("../../hardware/rtl/init_files/conv1/conv1_bias.hex", host_bias);
         apply_padding();
 
         #30 rst_n = 1; #50;
