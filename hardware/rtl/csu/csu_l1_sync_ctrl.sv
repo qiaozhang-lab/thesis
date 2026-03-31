@@ -114,8 +114,10 @@ module csu_l1_sync_ctrl (
                               end
             DRAIN           : if(compute_drain_done) state_next = WB;
             WB              : if(compute_wb_done_i) begin
-                                  if(is_last_layer_compute_i) state_next = IDLE;
-                                  else state_next = WAIT_DATA;
+                                    if(is_last_layer_compute_i) state_next = IDLE;
+                                    else
+                                        if(!fc_mode_i)  state_next = WAIT_DATA;
+                                        else            state_next = RELOAD;
                               end
             default         : state_next = IDLE;
         endcase
@@ -149,8 +151,10 @@ module csu_l1_sync_ctrl (
             end
             COMPUTE: begin
                 if(fc_mode_i) begin
-                    l1_weight_pop_o = !l1_weight_empty_i;
-                    l1_ifmap_pop_o  = !l1_ifmap_empty_i;
+                    if (!l1_weight_empty_i && !l1_ifmap_empty_i) begin
+                        l1_weight_pop_o = 1'b1;
+                        l1_ifmap_pop_o  = 1'b1;
+                    end
                     if(fc_cycles_cnt == (fc_cycles_num_i - 1'b1)) fc_cycles_done = 1'b1;
                 end else begin
                     // Phase 2: Skew Engine draining (No more popping)
@@ -201,9 +205,10 @@ module csu_l1_sync_ctrl (
             // 【核心修复】状态隔离：只要不在对应状态，立刻清零残留状态
             // ----------------------------------------------------
             if (state_curr != COMPUTE) begin
-                more_cycles2win_cnt    <= '0;
-                conv_win_has_fed_latch <= 1'b0;
-                next_ifmap_pop         <= 1'b1; //[修复] 确保下一次计算首拍必定 Pop
+                fc_cycles_cnt           <= '0;
+                more_cycles2win_cnt     <= '0;
+                conv_win_has_fed_latch  <= 1'b0;
+                next_ifmap_pop          <= 1'b1; //[修复] 确保下一次计算首拍必定 Pop
             end
 
             if (state_curr != PRELOAD_PULSE) begin

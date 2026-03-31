@@ -23,11 +23,6 @@
 ../rtl/memory/l2/l2_agu_io_feature.sv
 ../rtl/memory/l2/l2_agu_linear_1d.sv
 ../rtl/memory/l2/l2_memory_top.sv
-../rtl/memory/l1/l1_agu_control.sv
-../rtl/memory/l1/l1_bias_buffer.sv
-../rtl/memory/l1/l1_weight_skew.sv
-../rtl/memory/l1/l1_ifmap_line_skew.sv
-../rtl/memory/l1/l1_memory_top.sv
 ../rtl/memory/memory_top.sv
 ../rtl/csu/csu_l1_sync_ctrl.sv
 ../sim/unit_tests/tb_booth_encoder.sv
