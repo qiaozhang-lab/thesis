@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 11:12:46
- * @LastEditTime: 2026-04-03 10:07:41
+ * @LastEditTime: 2026-04-03 14:13:15
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/memory_top.sv
@@ -230,12 +230,12 @@ module memory_top (
         .clk_i(clk_i),
         .rst_async_n_i(rst_async_n_i),
         .l2_bias_valid_i(csu_l2_bias_rd_en_i),
-        .l2_bias_we_i(csu_l1_ifmap_mask_i),
+        .l2_bias_we_i(csu_wgt_row_mask_i),
         .l2_bias_data_i(l2_bias_data_vec_w),
         .l1_bias_full_o(l1_bias_full_o),
         .l1_bias_empty_o(l1_bias_empty_o),
         .preload_pulse_i(csu_l1_bias_pop_i),
-        .preload_mask_i(csu_l1_ifmap_mask_i),
+        .preload_mask_i(csu_wgt_row_mask_i),
         .l1_bias_data_o(bias_data_o)
     );
 

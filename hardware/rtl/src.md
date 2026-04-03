@@ -1,41 +1,35 @@
-# 🚀 项目接手摘要：面向边缘计算的 CNN 加速器 (DAE-Backtracking 架构)
+**标题：修复 DAE 架构下的全流程仿真：解决 Pooling 死锁、Monitor 偏移与权重初始化 X 态**
 
-这是当前项目的**核心架构基准**与**调试故障清单**。请作为后续逻辑修复与验证的唯一事实来源：
+**当前架构背景：**
+这是一个面向边缘计算的 CNN 加速器。包含 16x16 脉动阵列、Ping-Pong L2 Buffer 以及支持 2x2 池化的写回流水线。系统采用 **DAE（解耦访问执行）** 模式，通过影子寄存器（Pending/Active Bank）实现任务切换。上次测试 CONV1 已全面通过，这次在测试 CONV1 无缝衔接 CONV2，整个过程只改了 TB。
 
-#### 1. 核心架构与设计哲学
-*   **DAE 体系**：物理隔离的 **L2 Ping-Pong Buffer**。DMA 负责预取，计算核心（AGU）负责带掩码的局部读取。
-*   **16x16 脉动阵列**：采用 **Skew Engine**（产生三角形波前）和 **Deskew FIFO**（整理倒序排液时序）。
-*   **L1 缓存回溯**：在单通道卷积下，通过 **Pointer Backtracking** 复用 $K-1$ 行数据。
-*   **影子寄存器 (Shadow Register)**：通过 `update_active` 脉冲实现任务原子切换。
+**待解决的三大核心故障：**
 
-#### 2. 当前功能状态 (HW Auto-Looping 模式)
-*   **新特性**：硬件支持一次 `START` 后自动内循环计算多行（由 `compute_num` 控制）。
-*   **状态**：Tile 0 的第一行计算（Row 0）结果正确，数据通路物理可行。
+1.  **故障 A：CONV1 权重输入全为 'X' (L2 写选择失效)**
+    *   **现象：** Verdi 显示 `compute_top` 的 `din_west_data_i`（权重）在 CONV1 期间全为 `X`。
+    *   **根源：** 猜测TB 在初始加载 CONV1 权重时，硬件 Active Bank 的 `pingpong_sel_i` 尚处于复位后的不确定态。导致 `l2memory_weight_buffer.sv` 的写入逻辑无法判断目标 Bank，权重加载失败。
+    *   **诉求：** 可能需要在 `l2memory_weight_buffer.sv` 中对选择信号增加默认分支处理，并在 `tb_core_top.sv` 加载权重前显式下发 DMA 目标配置。
 
-#### 3. 当前三大重大故障 (待解决)
-**故障 A：计数器“灵异”归零 (Shadow Register 误触发)**
-*   **现象**：`hw_compute_cnt_i`（行计数器）从 0 变 1 后，立刻掉回 0。
-*   **根源**：影子寄存器的 **Promotion (晋升)** 逻辑太宽松。第一行写回（WB）结束时，硬件可能错误地判定为“任务结束”，导致 `update_active` 信号再次拉高，将 `Pending Bank` 里的初始配置（计数器=0）重新覆盖到了执行层。
+2.  **故障 B：Monitor 抓取结果全为 'X' (坐标计算“串台”)**
+    *   **现象：** CONV1 期间 `pool_out_valid` 正常，但监视器存入数组的数据是 `X`。
+    *   **根源：** 猜测TB 为了流水线效率，在 Tile N 计算尚未完全排液时就提前更新了下一帧 Tile N+1 的起始坐标变量（`cur_tile_start_x/y`）。异步 Monitor 在计算索引时使用了已被修改的变量。
+    *   **诉求：** 可以重构 Monitor，确保坐标变量与任务生命周期绑定。
 
-**故障 B：输出数据全是 'X' (X-State Contamination)**
-*   **现象**：`tb_conv1_ofmap.hex` 文件输出全是 `X` 态。
-*   **根源**：
-    1.  **存储器空读**：Pooling 单元在尝试读取 L2 OFMap Buffer 时，WB-AGU 可能尚未完成数据搬运，或者读写地址错位导致读取了未初始化的存储空间。
-    2.  **Pooling Line-Buffer 污染**：池化单元内部的行缓存（line_buf）没有复位逻辑，第一行（偶数行）存入的可能是 `X`，导致第二行（奇数行）累加/比较后结果全线崩盘。
+3.  **故障 C：CONV2 3D 卷积微任务死锁**
+    *   **现象：** 为了支持多通道，CONV2 被拆分为 10 个 `compute_num=1` 的任务。池化偶数行（只存不发）后，硬件卡死在 `IDLE`。
+    *   **根源：** 猜测偶数行池化不产生 `ext_done`，导致基于 `all_ext_done` 的中断 `irq` 逻辑死等，无法释放软件 `wait` 语句。
+    *   **诉求：** 或许可以修改 `csu_top.sv`，让偶数行池化任务在 `wb_to_buf_done` 后直接触发任务结束并释放 `hw_busy`。
 
-**故障 C：阵列计算乱序 (Systolic Array Desync)**
-*   **现象**：从第二行计算开始，阵列输出 `final_data_o` 逻辑错误。
-*   **根源**：L1 Buffer 的 **Backtracking 指针**与 AGU 的**补给逻辑**失步。AGU 在 `compute_cnt > 0` 时计算的 L2 偏移量没能准确对齐 L1 FIFO 的头部，导致阵列吃到了错误的空间像素。
-
-#### 4. 下一步行动计划 (新窗口立即执行)
-1.  **硬化影子寄存器触发逻辑**：修改 `csu_regfile.sv`，确保 `update_active` 仅在 CPU 明确写入 `START` 且硬件处于 `IDLE` 时触发，严禁在 `Auto-Looping` 期间二次翻转。
-2.  **消除 X 态源头**：
-    *   在 `csu_pooling_unit.sv` 中为 `line_buf` 强制添加同步复位。
-    *   检查 `wb_to_buf_done` 与 `pool_start` 的时序。Pooling 必须等待 SRAM 写入完成后的下一个周期再启动读取。
-3.  **对齐 L1-AGU 握手**：核对 AGU 在回溯模式下的起址计算公式。
+**任务要求：**
+在上述猜测为真的情况下：
+1. 提供 `l2memory_weight_buffer.sv` 的健壮性补丁。
+2. 提供 `csu_top.sv` 的任务结束判定重构代码。
+3. 提供一份完整的 `tb_core_top.sv`。要求：显式初始化 DMA 目标、同步 IRQ 握手、且 Monitor 抓取逻辑绝对安全（解决变量串台导致的 X 态）。
+如果不为真，则自行排查。
 
 ---
-**当前验证状态**：LeNet-5 Conv1 (14x14x6)。Tile 0 运行中，卡在 Row 1 的循环推进逻辑上。
+
+**去吧，在新窗口我会针对这三个点给你最完美的“软硬协同”修正案。**
 
 
 你需要仔细阅读以下的代码内容，理清楚整个流程，然后找到藏在里面的 bug。
@@ -96,11 +90,9 @@
 
 /**
  * @Author: Qiao Zhang
- * @Date: 2026-04-01 15:02:48
- * @LastEditTime: 2026-04-02 22:52:12
- * @LastEditors: Qiao Zhang
- * @Description:
- * @FilePath: /thesis/hardware/sim/tb_core_top.sv
+ * @Description: Seamless NPU Top Testbench - Final Hardened Edition
+ *               - 增加 DMA Target 强制同步，避免 Ping-Pong 残留
+ *               - Monitor 增加 Active 坐标锁存器，消灭流水线异步覆盖
  */
 `timescale 1ns/1ps
 `include "def_basic.sv"
@@ -109,52 +101,36 @@
 
 module tb_core_top();
 
-    // ====================================================================
-    // 1. 基础时钟与复位
-    // ====================================================================
-    logic clk;
-    logic rst_n;
+    logic clk, rst_n;
+    initial begin clk = 0; forever #5 clk = ~clk; end
+    initial begin rst_n = 0; #50 rst_n = 1; end
 
-    initial begin
-        clk = 0; forever #5 clk = ~clk;
-    end
-
-    initial begin
-        rst_n = 0; #50 rst_n = 1;
-    end
-
-    // ====================================================================
-    // 2. 接口信号声明
-    // ====================================================================
     logic        cpu_we;
-    logic [6:0]  cpu_addr;
+    logic[6:0]  cpu_addr;
     logic [31:0] cpu_wdata;
     logic[31:0] cpu_rdata;
 
     logic        dma_ifmap_en;
-    logic[L2_IFMAP_AW-1:0]   dma_ifmap_addr;
-    logic signed[7:0]        dma_ifmap_wdata [23];
+    logic[L2_IFMAP_AW-1:0]  dma_ifmap_addr;
+    logic signed [7:0]       dma_ifmap_wdata [23];
 
     logic        dma_wgt_en;
-    logic [L2_WEIGHT_AW-1:0]  dma_wgt_addr;
-    logic signed [7:0]        dma_wgt_wdata[16];
+    logic [L2_WEIGHT_AW-1:0] dma_wgt_addr;
+    logic signed [7:0]       dma_wgt_wdata[16];
 
     logic        dma_bias_en;
     logic [3:0]  dma_bias_bank;
     logic [3:0]  dma_bias_addr;
-    logic signed[31:0]       dma_bias_wdata;
+    logic signed [31:0]      dma_bias_wdata;
 
     logic        dma_ext_ready;
     logic        dma_ext_valid;
-    logic [31:0] dma_ext_addr;
-    logic signed [7:0]        dma_ext_wdata[16];
+    logic[31:0] dma_ext_addr;
+    logic signed [7:0]       dma_ext_wdata[16];
     logic        irq;
 
-    assign dma_ext_ready = 1'b1; // TB 始终准备好接收数据
+    assign dma_ext_ready = 1'b1;
 
-    // ====================================================================
-    // 3. 顶层核心实例化
-    // ====================================================================
     core_top u_core (
         .clk_i(clk), .rst_async_n_i(rst_n),
         .cpu_we_i(cpu_we), .cpu_addr_i(cpu_addr), .cpu_wdata_i(cpu_wdata), .cpu_rdata_o(cpu_rdata),
@@ -162,245 +138,318 @@ module tb_core_top();
         .dma_wgt_en_i(dma_wgt_en), .dma_wgt_addr_i(dma_wgt_addr), .dma_wgt_wdata_i(dma_wgt_wdata),
         .dma_bias_en_i(dma_bias_en), .dma_bias_bank_i(dma_bias_bank), .dma_bias_addr_i(dma_bias_addr), .dma_bias_wdata_i(dma_bias_wdata),
         .dma_ext_ready_i(dma_ext_ready), .dma_ext_valid_o(dma_ext_valid), .dma_ext_addr_o(dma_ext_addr), .dma_ext_wdata_o(dma_ext_wdata),
-        .has_relu_i(1'b1), .has_scale_i(1'b1),
-        .irq_o(irq)
+        .has_relu_i(1'b1), .has_scale_i(1'b1), .irq_o(irq)
     );
 
     // ====================================================================
-    // 4. 数据装载区与 Padding 处理
+    // 增强型状态变量锁存器 (隔离 CPU 快速步进与硬件慢速运算的冲突)
     // ====================================================================
-    logic [7:0]  img_in     [0:28*28-1];
-    logic [7:0]  padded_img [0:31][0:31]; // 编译器级别的 32x32 Padded 图
+    int   pending_start_y = 0;
+    int   pending_start_x = 0;
+    int   active_start_y  = 0;
+    int   active_start_x  = 0;
+    int   local_pool_row  = 0;
+    logic is_conv2_phase  = 1'b0;
 
-    logic [47:0] conv1_w[0:24];
-    logic [31:0] conv1_b [0:5];
+    logic [7:0]   img_in[0:28*28-1];
+    logic [7:0]   padded_img[0:31][0:31];
+    logic [47:0]  conv1_w[0:24];
+    logic [31:0]  conv1_b [0:5];
+
+    logic[127:0] conv2_w [0:149];
+    logic[31:0]  conv2_b [0:15];
+
+    logic signed [7:0] conv1_out[0:13][0:13][0:5];
+    logic signed[7:0] conv2_out[0:4][0:4][0:15];
 
     initial begin
-        // 载入 Python 导出的基础数据 (请确保路径一致)
         $readmemh("../../hardware/rtl/init_files/conv1/input_image.hex", img_in);
         $readmemh("../../hardware/rtl/init_files/conv1/conv1_weights.hex", conv1_w);
         $readmemh("../../hardware/rtl/init_files/conv1/conv1_bias.hex", conv1_b);
+        $readmemh("../../hardware/rtl/init_files/conv2/conv2_weights.hex", conv2_w);
+        $readmemh("../../hardware/rtl/init_files/conv2/conv2_bias.hex", conv2_b);
 
-        // 模拟编译器行为：在发送给硬件前，在内存中补齐 Padding=2
         for(int i=0; i<32; i++) begin
             for(int j=0; j<32; j++) begin
-                if(i>=2 && i<30 && j>=2 && j<30)
-                    padded_img[i][j] = img_in[(i-2)*28 + (j-2)];
-                else
-                    padded_img[i][j] = 8'h00;
+                if(i>=2 && i<30 && j>=2 && j<30) padded_img[i][j] = img_in[(i-2)*28 + (j-2)];
+                else padded_img[i][j] = 8'h00;
             end
         end
     end
 
-    // ====================================================================
-    // 5. 驱动 Tasks
-    // ====================================================================
-    task cpu_write(input [6:0] addr, input [31:0] data);
-        @(posedge clk);
-        cpu_we <= 1'b1; cpu_addr <= addr; cpu_wdata <= data;
-        @(posedge clk);
-        cpu_we <= 1'b0;
+    task static cpu_write(input [6:0] addr, input [31:0] data);
+        @(posedge clk); cpu_we <= 1'b1; cpu_addr <= addr; cpu_wdata <= data;
+        @(posedge clk); cpu_we <= 1'b0;
     endtask
 
-    task load_wb_conv1();
-        // 载入 25 拍权重 (每拍包含 6 个通道的数据)
-        for (int i=0; i<25; i++) begin
-            @(posedge clk); dma_wgt_en <= 1'b1; dma_wgt_addr <= i;
-            for (int b=0; b<16; b++) dma_wgt_wdata[b] <= (b<6) ? conv1_w[i][b*8 +: 8] : 8'h00;
-        end
-        @(posedge clk); dma_wgt_en <= 1'b0;
-        // 载入 6 个通道的偏置
-        for (int b=0; b<6; b++) begin
-            @(posedge clk); dma_bias_en <= 1'b1; dma_bias_bank <= b;
-            dma_bias_addr <= 0; dma_bias_wdata <= conv1_b[b];
-        end
-        @(posedge clk); dma_bias_en <= 1'b0;
-    endtask
-
-    // 看门狗任务
-    // 参数：超时时间（单位：ns/ps，取决于时间精度），超时后执行的语句
-    task automatic watchdog(
-        input time timeout,
-        input string msg = "Watchdog timeout!"
-    );
-        fork
-            begin
-                #(timeout);
-                $error("%s (timeout: %t)", msg, $time);
-                $stop;  // 或 $finish，根据需求选择
-            end
-        join_none
-    endtask
-    // ====================================================================
-    // 6. 核心：编译器视角的 4-Tile 切分调度引擎
-    // ====================================================================
-    int cur_tile_start_y, cur_tile_start_x; // 供 Monitor 定位使用
-    int local_pool_row = 0;                 // 供 Monitor 定位使用
-    int m_i; // 用于 Monitor 的静态循环变量
-    // 增加一个静态信号中转站
-    logic [15:0] static_y_val;
-    logic ifmap_pp = 1'b0;
-
-    task run_tile(
-        input int start_out_y, input int num_out_y,
-        input int start_out_x, input int num_out_x,
-        input int start_in_y,  input int num_in_y,
-        input int start_in_x,  input int num_in_x
-    );
-        logic compute_ifmap_sel;
+    // 【新增】显式设置 DMA 写入目标 Bank，防止污染正在执行的通道
+    task static set_dma_target(input logic wgt_sel, input logic bias_sel);
         logic [31:0] cfg_14;
-        // [修复 1]：根据当前 Tile 的输入宽度动态计算 L1 Buffer 掩码
-        logic [22:0] current_col_mask;
-
-        cur_tile_start_y = start_out_y;
-        cur_tile_start_x = start_out_x;
-        local_pool_row = 0;
-
-        current_col_mask = (1 << num_in_x) - 1; // 完美产生对应的全 1 掩码
-
-        $display("  -> Processing Tile (Out_X:%0d, Out_Y:%0d, W:%0d, H:%0d)...", start_out_x, start_out_y, num_out_x, num_out_y);
-
-        // 1. DMA 按需装载 (注意写入 7'h14 时的组装)
         cfg_14 = 0;
-        cfg_14[30:24] = current_col_mask[22:16];
-        cfg_14[6]     = 1'b1;   // bias_sel
-        cfg_14[5:4]   = 2'b00;  // dma_sel
-        cfg_14[3:2]   = 2'b00;  // ofmap_sel
-        cfg_14[1]     = 1'b1;   // wgt_sel
-        cfg_14[0]     = ifmap_pp; // ifmap_sel (DMA加载给另外一边)
+        cfg_14[6] = bias_sel;
+        cfg_14[1] = wgt_sel;
+        cpu_write(7'h14, cfg_14);
+        cpu_write(7'h00, 32'h0000_0100); // 仅触发 update_active
+        @(posedge clk); @(posedge clk);
+        wait(u_core.u_csu.update_active == 1'b0);
+    endtask
+
+    task static dma_load_ifmap(input int start_in_y, input int start_in_x, input int num_in_y, input int num_in_x, input logic ping_pong);
+        logic [31:0] cfg_14;
+        int r, b;
+        cfg_14 = 0; cfg_14[0] = ping_pong;
         cpu_write(7'h14, cfg_14);
 
-        for (int r=0; r<num_in_y; r++) begin
-            @(posedge clk); dma_ifmap_en <= 1'b1; dma_ifmap_addr <= r;
-            for (int b=0; b<23; b++) begin
+        for (r=0; r<num_in_y; r++) begin
+            @(posedge clk); dma_ifmap_en <= 1'b1; dma_ifmap_addr <= r[L2_IFMAP_AW-1:0];
+            for (b=0; b<23; b++) begin
                 if (b < num_in_x) dma_ifmap_wdata[b] <= padded_img[start_in_y + r][start_in_x + b];
                 else dma_ifmap_wdata[b] <= 8'h00;
             end
         end
         @(posedge clk); dma_ifmap_en <= 1'b0;
+    endtask
 
-        // 2. 动态配置掩码与 Tile 参数
-        // 覆盖 tb main 块里的死值，为每个 Tile 量身定做掩码
+    task static config_and_start(input int num_out_y, input int num_out_x, input int num_in_x, input logic ping_pong);
+        logic [31:0] cfg_14;
+        logic [22:0] current_col_mask;
+        current_col_mask = (1 << num_in_x) - 1;
+
         cpu_write(7'h10, {current_col_mask[15:0], 16'h003F});
         cpu_write(7'h50, {16'(num_out_x >> 1), 16'd6});
         cpu_write(7'h08, {16'(num_out_y), 16'd4});
 
-        // 3. One-Shot 发射！
-        compute_ifmap_sel = ~ifmap_pp;
-        cfg_14[0] = compute_ifmap_sel;
+        cfg_14 = 0;
+        cfg_14[30:24] = current_col_mask[22:16];
+        cfg_14[6]     = 1'b1;     // 读 Pong
+        cfg_14[1]     = 1'b1;     // 读 Pong
+        cfg_14[0]     = ~ping_pong;
         cpu_write(7'h14, cfg_14);
 
         cpu_write(7'h20, 0);
-        cpu_write(7'h00, 32'h0000_0111); // START 脉冲
-
-        // 4. [最关键修复]：绝对不再用 wait(u_fsm.state_curr == 0) !!!
-        // 必须死等直到所有 Pooling 和 DMA Export 彻底干完，发回 IRQ 中断
-        wait(irq == 1'b1);
-        @(posedge clk);
-        // 清除中断锁存标志，防止死锁 (W1C 协议，写 1 清零位 [1] 和 [2])
-        cpu_write(7'h04, 32'h0000_0006);
-        wait(irq == 1'b0); // 确保中断信号彻底掉下去，再进入下一个 Tile
-
-        ifmap_pp = ~ifmap_pp;
+        cpu_write(7'h00, 32'h0000_0111);
     endtask
 
-    // ====================================================================
-    // 7. 流程调度主控
-    // ====================================================================
+    task static dma_load_conv2_row(input int out_y, input logic ping_pong);
+        logic[31:0] cfg_14;
+        int l2_addr;
+        int ic, r, c;
+        l2_addr = 0;
+        cfg_14 = 0;
+        cfg_14[0] = ping_pong;
+        cpu_write(7'h14, cfg_14);
+
+        for (ic = 0; ic < 6; ic = ic + 1) begin
+            for (r = 0; r < 5; r = r + 1) begin
+                int in_y ;
+                in_y = out_y + r;
+                @(posedge clk);
+                dma_ifmap_en <= 1'b1;
+                dma_ifmap_addr <= l2_addr[L2_IFMAP_AW-1:0];
+                l2_addr = l2_addr + 1;
+                for (c = 0; c < 23; c = c + 1) begin
+                    if (c < 14) dma_ifmap_wdata[c] <= conv1_out[in_y][c][ic];
+                    else        dma_ifmap_wdata[c] <= 8'h00;
+                end
+            end
+        end
+        @(posedge clk); dma_ifmap_en <= 1'b0;
+    endtask
+
+    task static config_and_start_conv2(input logic ping_pong);
+        logic[31:0] cfg_14;
+        cpu_write(7'h50, {16'd5, 16'd16});
+        cpu_write(7'h08, {16'd1, 16'd1});
+
+        cfg_14 = 0;
+        cfg_14[6]   = 1'b0;       // 读 Ping
+        cfg_14[1]   = 1'b0;       // 读 Ping
+        cfg_14[0]   = ~ping_pong;
+        cpu_write(7'h14, cfg_14);
+
+        cpu_write(7'h20, 0);
+        cpu_write(7'h00, 32'h0000_0119);
+    endtask
+
     initial begin
-        watchdog(100us, "DUT response timeout");
+        int i, r, b;
         cpu_we = 0; dma_ifmap_en = 0; dma_wgt_en = 0; dma_bias_en = 0;
         wait(rst_n == 1'b1);
         #100;
-        $display("==================================================");
-        $display("🚀 Padded 32x32 to 4-Tile HW Simulation Started");
-        $display("==================================================");
-
-        load_wb_conv1();
-
-        // 静态参数配置
-        cpu_write(7'h0C, 1);    // ic_num = 1
-        cpu_write(7'h10, 32'hFFFF_003F); // row_mask (6 OC)
-        cpu_write(7'h14, 32'h0F00_0000); // ifmap_col_mask
-        cpu_write(7'h30, {8'd6, 8'd16, 8'd5, 8'd5}); // {tile_h(OC), tile_w, k_h, k_w}
-        cpu_write(7'h3C, 25);   // win_fetch_len
-
-        // -------------------------------------------------------------
-        // 精确的 4 象限切分调度 (含 Halo)
-        // -------------------------------------------------------------
-        // Tile 0: 左上 (Out: W=0~15, H=0~15)
-        // 需要输入: W=0~19 (20), H=0~19 (20)
-        run_tile(0, 16, 0, 16, 0, 20, 0, 20);
-
-        // Tile 1: 右上 (Out: W=16~27, H=0~15)
-        // 需要输入: W=16~31 (16), H=0~19 (20)
-        run_tile(0, 16, 16, 12, 0, 20, 16, 16);
-
-        // Tile 2: 左下 (Out: W=0~15, H=16~27)
-        // 需要输入: W=0~19 (20), H=16~31 (16)
-        run_tile(16, 12, 0, 16, 16, 16, 0, 20);
-
-        // Tile 3: 右下 (Out: W=16~27, H=16~27)
-        // 需要输入: W=16~31 (16), H=16~31 (16)
-        run_tile(16, 12, 16, 12, 16, 16, 16, 16);
+        watchdog(1ms, "DUT response timeout");
 
         $display("==================================================");
-        $display("✅ CONV1 Verification Complete. Exporting results...");
+        $display("🚀 Seamless CONV1 -> CONV2 Simulation Started");
+        $display("==================================================");
 
-        // 导出结果以便与 Python 脚本完美 Diff
+        // ================= CONV1 Phase =================
+        // 确保 DMA 写 Pong Bank (sel=0)
+        set_dma_target(1'b0, 1'b0);
+
+        for (i=0; i<25; i++) begin
+            @(posedge clk); dma_wgt_en <= 1'b1; dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            for (b=0; b<16; b++) dma_wgt_wdata[b] <= (b<6) ? conv1_w[i][b*8 +: 8] : 8'h00;
+        end
+        @(posedge clk); dma_wgt_en <= 1'b0;
+        for (b=0; b<6; b++) begin
+            @(posedge clk); dma_bias_en <= 1'b1; dma_bias_bank <= b[3:0]; dma_bias_addr <= 0; dma_bias_wdata <= conv1_b[b];
+        end
+        @(posedge clk); dma_bias_en <= 1'b0;
+
+        cpu_write(7'h0C, 1);
+        cpu_write(7'h30, {8'd6, 8'd16, 8'd5, 8'd5});
+        cpu_write(7'h3C, 25);
+
+        // 将 Pending 写入，Monitor 在 update_active 时才会抓取
+        dma_load_ifmap(0, 0, 20, 20, 1'b0);
+        pending_start_y = 0; pending_start_x = 0;
+        config_and_start(16, 16, 20, 1'b0);
+
+        dma_load_ifmap(0, 16, 20, 16, 1'b1);
+        pending_start_y = 0; pending_start_x = 16;
+        config_and_start(16, 12, 16, 1'b1);
+        wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+
+        dma_load_ifmap(16, 0, 16, 20, 1'b0);
+        pending_start_y = 16; pending_start_x = 0;
+        config_and_start(12, 16, 20, 1'b0);
+        wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+
+        dma_load_ifmap(16, 16, 16, 16, 1'b1);
+        pending_start_y = 16; pending_start_x = 16;
+        config_and_start(12, 12, 16, 1'b1);
+        wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+        wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+
+        $display("✅ CONV1 Phase Done.");
+
+        // ================= CONV2 Phase =================
+        is_conv2_phase = 1'b1;
+
+        // 切换 DMA 目标到 Ping (sel=1)，避免覆盖残存的流水线 Pong
+        set_dma_target(1'b1, 1'b1);
+
+        for (i=0; i<150; i++) begin
+            @(posedge clk); dma_wgt_en <= 1'b1; dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            for (b=0; b<16; b++) dma_wgt_wdata[b] <= conv2_w[i][b*8 +: 8];
+        end
+        @(posedge clk); dma_wgt_en <= 1'b0;
+        for (b=0; b<16; b++) begin
+            @(posedge clk); dma_bias_en <= 1'b1; dma_bias_bank <= b[3:0]; dma_bias_addr <= 0; dma_bias_wdata <= conv2_b[b];
+        end
+        @(posedge clk); dma_bias_en <= 1'b0;
+
+        cpu_write(7'h0C, 6);
+        cpu_write(7'h30, {8'd16, 8'd10, 8'd5, 8'd5});
+        cpu_write(7'h3C, 25);
+        cpu_write(7'h10, {14'h3FFF, 16'hFFFF});
+
+        // ================== 修复后的严格同步 DAE 调度 ==================
+        // 第一帧 (r=0)：写 Pong (1'b0), 计算读 Pong
+        dma_load_conv2_row(0, 1'b0);
+        pending_start_y = 0;
+        config_and_start_conv2(1'b0);
+
+        for (r = 1; r < 10; r = r + 1) begin
+            logic current_pp;
+            current_pp = (r % 2 == 1);
+
+            // 【关键修复】：必须等待上一个 Tile 计算完全结束并抛出 IRQ！
+            // 否则 CPU 的全速循环会导致 DMA 冲刷掉正在被阵列读取的 IFMap 数据
+            wait(irq == 1'b1);
+            @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+
+            // 等待硬件空闲后，再往备用 Bank 加载下一帧数据
+            dma_load_conv2_row(r, current_pp);
+            pending_start_y = r;
+            config_and_start_conv2(current_pp);
+        end
+
+        // 扫尾等待最后一行完成
+        wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+
+        $display("✅ CONV2 Phase Done.");
         export_results();
-
-        $display("==================================================");
         $finish;
     end
 
     // ====================================================================
-    // 8. 智能侦测器 (Monitor)与导出
+    // 8. 智能监视器 (使用 Active 锁存屏障消除串台)
     // ====================================================================
-    logic signed [7:0] conv1_out[0:13][0:13][0:5]; // [H][W][C] = 14x14x6
-
+    int m_i;
     always @(posedge clk) begin
+        // 关键屏障：只有硬件正式启动下一帧时，才允许坐标更替，并重置池化计数器
+        if (u_core.u_csu.update_active) begin
+            active_start_y <= pending_start_y;
+            active_start_x <= pending_start_x;
+            local_pool_row <= 0;
+        end
+
         if (u_core.u_csu.pool_valid_w) begin
-            int oc      ;
-            int act_col ;
-            int act_row ;
+            int oc, act_col, act_row;
+
             oc      = u_core.u_csu.pool_oc_idx;
             act_col = u_core.u_csu.cfg.activate_col;
             act_row = u_core.u_csu.cfg.activate_row;
 
-            // 【修复关键】：使用外部声明的 m_i，避免自动变量错误
             for (m_i = 0; m_i < 8; m_i = m_i + 1) begin
                 if (m_i < act_col) begin
-                    int pool_x, pool_y;
-                    pool_y = cur_tile_start_y / 2 + local_pool_row;
-                    pool_x = cur_tile_start_x / 2 + m_i;
-                    conv1_out[pool_y][pool_x][oc] = u_core.u_csu.pool_out_data_w[m_i];
+                    if (!is_conv2_phase) begin
+                        int px, py;
+                        py = active_start_y / 2 + local_pool_row;
+                        px = active_start_x / 2 + m_i;
+                        conv1_out[py][px][oc] = u_core.u_csu.pool_out_data_w[m_i];
+                    end else begin
+                        int py;
+                        py = active_start_y / 2; // CONV2 高度除以2就是最终坐标
+                        conv2_out[py][m_i][oc] = u_core.u_csu.pool_out_data_w[m_i];
+                    end
                 end
             end
-            if (oc == act_row - 1) local_pool_row++;
+            if (!is_conv2_phase && oc == act_row - 1) local_pool_row <= local_pool_row + 1;
         end
     end
 
-    // 导出对齐验证的 HEX 文件
-    task export_results();
-        int fd;
-        fd = $fopen("tb_conv1_ofmap.hex", "w");
-        for (int r=0; r<14; r++) begin
-            for (int c=0; c<14; c++) begin
-                logic [47:0] pack_val;
-                pack_val = 0;
-                for (int k=0; k<6; k++) begin
-                    // 按照 Python 的 48-bit 拼接方式 (CH5 .. CH0)
-                    pack_val |= ({40'd0, conv1_out[r][c][k]} & 48'hFF) << (k*8);
-                end
-                $fdisplay(fd, "%012x", pack_val);
+    // 导出结果
+    task static export_results();
+        int fd1, fd2;
+        int r, c, k;
+        fd1 = $fopen("tb_conv1_ofmap.hex", "w");
+        for (r=0; r<14; r++) begin
+            for (c=0; c<14; c++) begin
+                logic [47:0] p1 ;
+
+                p1 = 0;
+                for (k=0; k<6; k++) p1 |= ({40'd0, conv1_out[r][c][k]} & 48'hFF) << (k*8);
+                $fdisplay(fd1, "%012x", p1);
             end
         end
-        $fclose(fd);
-        $display("File generated: tb_conv1_ofmap.hex");
+        $fclose(fd1);
+
+        fd2 = $fopen("tb_conv2_ofmap.hex", "w");
+        for (r=0; r<5; r++) begin
+            for (c=0; c<5; c++) begin
+                logic [127:0] p2;
+
+                p2 = 0;
+                for (k=0; k<16; k++) p2 |= ({120'd0, conv2_out[r][c][k]} & 128'hFF) << (k*8);
+                $fdisplay(fd2, "%032x", p2);
+            end
+        end
+        $fclose(fd2);
     endtask
 
+    task automatic watchdog(input time timeout, input string msg = "Watchdog timeout!");
+        fork
+            begin
+                #(timeout);
+                $error("%s (timeout: %t)", msg, $time);
+                $stop;
+            end
+        join_none
+    endtask
 endmodule
+
 
 ```
 
@@ -898,7 +947,7 @@ endmodule : compute_top
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 11:12:46
- * @LastEditTime: 2026-04-03 10:07:41
+ * @LastEditTime: 2026-04-03 14:13:15
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/memory_top.sv
@@ -1127,12 +1176,12 @@ module memory_top (
         .clk_i(clk_i),
         .rst_async_n_i(rst_async_n_i),
         .l2_bias_valid_i(csu_l2_bias_rd_en_i),
-        .l2_bias_we_i(csu_l1_ifmap_mask_i),
+        .l2_bias_we_i(csu_wgt_row_mask_i),
         .l2_bias_data_i(l2_bias_data_vec_w),
         .l1_bias_full_o(l1_bias_full_o),
         .l1_bias_empty_o(l1_bias_empty_o),
         .preload_pulse_i(csu_l1_bias_pop_i),
-        .preload_mask_i(csu_l1_ifmap_mask_i),
+        .preload_mask_i(csu_wgt_row_mask_i),
         .l1_bias_data_o(bias_data_o)
     );
 
@@ -2058,13 +2107,20 @@ endmodule : l2memory_ofmap_buffer
 
 #### l2memory_weight_buffer.sv
 ```systemverilog
+
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-31 15:24:10
- * @LastEditTime: 2026-04-01 22:10:36
+ * @LastEditTime: 2026-04-03 12:40:37
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/l2memory/l2memory_weight_buffer.sv
+ */
+/**
+ * @Author: Qiao Zhang
+ * @Description:
+ *   L2 Weight Buffer.
+ *   - 增加 X 态防抖兜底，严格控制读写互斥。
  */
 `timescale 1ns/1ps
 `include "def_basic.sv"
@@ -2075,7 +2131,7 @@ module l2memory_weight_buffer (
     input  logic                                rst_async_n_i,
 
     input  logic                                pingpong_sel_i,
-    input  logic[L2_WEIGHT_BANK-1:0]           row_mask_i, // 仅用于 Read 端的功耗隔离
+    input  logic[L2_WEIGHT_BANK-1:0]           row_mask_i,
 
     input  logic                                dma_wgt_valid_i,
     input  logic[L2_WEIGHT_AW-1:0]             dma_wgt_addr_i,
@@ -2090,48 +2146,46 @@ module l2memory_weight_buffer (
 );
 
     logic signed [BYTE_W-1:0] ping_ram[L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
-    logic signed [BYTE_W-1:0] pong_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
+    logic signed[BYTE_W-1:0] pong_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
 
     // ====================================================================
-    // B. Write Path Logic: 纯粹由 DMA 控制，移除行掩码，实现预取解耦
+    // B. Write Path Logic: (DMA 加载端)
     // ====================================================================
     always_ff @(posedge clk_i) begin : write_logic
         if (dma_wgt_valid_i) begin
             for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
-                // 无条件全写，依赖读掩码来抛弃无用数据
-                if (pingpong_sel_i == 1'b0) begin
-                    pong_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
-                end else begin
+                // 使用标准 == (可综合)
+                // 仿真逻辑：如果 sel 为 X 或 0，均进入 else 分支写入 pong_ram
+                if (pingpong_sel_i == 1'b1) begin
                     ping_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
+                end else begin
+                    pong_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
                 end
             end
         end
     end : write_logic
 
     // ====================================================================
-    // C. Read Path Logic: 保留 Operand Isolation (操作数隔离)
+    // C. Read Path Logic: (AGU 计算读取端)
     // ====================================================================
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin : read_logic
         if (!rst_async_n_i) begin
             l2_weight_valid_o <= 1'b0;
             l2_weight_we_o    <= '0;
-            for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
-                l2_weight_data_o[b] <= '0;
-            end
+            for (int b = 0; b < L2_WEIGHT_BANK; b++) l2_weight_data_o[b] <= '0;
         end else begin
             l2_weight_valid_o <= agu_wgt_rd_en_i;
-
             if (agu_wgt_rd_en_i) begin
-                l2_weight_we_o <= row_mask_i; // 传递给 L1 用于隔离
+                l2_weight_we_o <= row_mask_i;
                 for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
                     if (row_mask_i[b]) begin
-                        if (pingpong_sel_i == 1'b0) begin
-                            l2_weight_data_o[b] <= ping_ram[b][agu_wgt_addr_i];
-                        end else begin
+                        // 逻辑需与写路径严格对称：DMA写Ping时，计算读Pong
+                        if (pingpong_sel_i == 1'b1)
                             l2_weight_data_o[b] <= pong_ram[b][agu_wgt_addr_i];
-                        end
+                        else
+                            l2_weight_data_o[b] <= ping_ram[b][agu_wgt_addr_i];
                     end else begin
-                        l2_weight_data_o[b] <= '0; // 硬件静默，极大节省功耗
+                        l2_weight_data_o[b] <= '0;
                     end
                 end
             end else begin
@@ -2141,6 +2195,8 @@ module l2memory_weight_buffer (
     end : read_logic
 
 endmodule : l2memory_weight_buffer
+
+
 ```
 
 ## CSU
@@ -2324,7 +2380,7 @@ module csu_top (
     assign csu_wgt_sel_o        = cfg.ifmap_sel[1];
     assign csu_wgt_row_mask_o   = cfg.row_mask;
     assign csu_bias_sel_o       = cfg.bias_sel;
-    assign csu_ofmap_pp_sel_o   = compute_cnt_q[0];
+    assign csu_ofmap_pp_sel_o   = pool_odd_toggle;
     assign csu_wb_col_mask_o    = cfg.col_mask[15:0];
     assign kernel_w_o           = cfg.k_w[KERNEL_WIDTH-1:0];
     assign kernel_h_o           = cfg.k_h[KERNEL_WIDTH-1:0];
@@ -2482,14 +2538,19 @@ module csu_top (
     // ====================================================================
     // [修复] G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
     // ====================================================================
-    logic [15:0] ext_cnt_q;
+    logic[15:0] ext_cnt_q;
     logic [15:0] expected_ext_num;
     logic all_ext_done;
     logic ext_busy_q;
 
     // 根据是否开启池化，计算写回的总行数 (Pooling 减半)
     assign expected_ext_num = cfg.gctrl[4] ? {1'b0, cfg.compute_num[15:1]} : cfg.compute_num;
-    assign all_ext_done     = ext_done && (ext_cnt_q == expected_ext_num - 1'b1);
+
+    // 【核心修复】：防止微任务死锁
+    // 如果 expected_ext_num 为 0 (比如 compute_num=1 且开启池化，偶数行无导出操作)，
+    // 则没有 ext_done 产生。此时应该直接跨级抓取 pool_done 作为整个流水线清空的标志。
+    assign all_ext_done     = (expected_ext_num == 0) ? pool_done :
+                              (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
@@ -2499,12 +2560,10 @@ module csu_top (
             if (start_pulse) begin
                 ext_cnt_q  <= '0;
                 ext_busy_q <= 1'b1;
+            end else if (all_ext_done) begin
+                ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
             end else if (ext_done) begin
-                if (all_ext_done) begin
-                    ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
-                end else begin
-                    ext_cnt_q <= ext_cnt_q + 1'b1;
-                end
+                ext_cnt_q <= ext_cnt_q + 1'b1;
             end
         end
     end
@@ -2622,7 +2681,6 @@ module csu_top (
     );
 
 endmodule : csu_top
-
 
 ```
 ### agu_l2

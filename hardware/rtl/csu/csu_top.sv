@@ -176,7 +176,7 @@ module csu_top (
     assign csu_wgt_sel_o        = cfg.ifmap_sel[1];
     assign csu_wgt_row_mask_o   = cfg.row_mask;
     assign csu_bias_sel_o       = cfg.bias_sel;
-    assign csu_ofmap_pp_sel_o   = compute_cnt_q[0];
+    assign csu_ofmap_pp_sel_o   = pool_odd_toggle;
     assign csu_wb_col_mask_o    = cfg.col_mask[15:0];
     assign kernel_w_o           = cfg.k_w[KERNEL_WIDTH-1:0];
     assign kernel_h_o           = cfg.k_h[KERNEL_WIDTH-1:0];
@@ -334,14 +334,19 @@ module csu_top (
     // ====================================================================
     // [修复] G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
     // ====================================================================
-    logic [15:0] ext_cnt_q;
+    logic[15:0] ext_cnt_q;
     logic [15:0] expected_ext_num;
     logic all_ext_done;
     logic ext_busy_q;
 
     // 根据是否开启池化，计算写回的总行数 (Pooling 减半)
     assign expected_ext_num = cfg.gctrl[4] ? {1'b0, cfg.compute_num[15:1]} : cfg.compute_num;
-    assign all_ext_done     = ext_done && (ext_cnt_q == expected_ext_num - 1'b1);
+
+    // 【核心修复】：防止微任务死锁
+    // 如果 expected_ext_num 为 0 (比如 compute_num=1 且开启池化，偶数行无导出操作)，
+    // 则没有 ext_done 产生。此时应该直接跨级抓取 pool_done 作为整个流水线清空的标志。
+    assign all_ext_done     = (expected_ext_num == 0) ? pool_done :
+                              (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
@@ -351,12 +356,10 @@ module csu_top (
             if (start_pulse) begin
                 ext_cnt_q  <= '0;
                 ext_busy_q <= 1'b1;
+            end else if (all_ext_done) begin
+                ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
             end else if (ext_done) begin
-                if (all_ext_done) begin
-                    ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
-                end else begin
-                    ext_cnt_q <= ext_cnt_q + 1'b1;
-                end
+                ext_cnt_q <= ext_cnt_q + 1'b1;
             end
         end
     end
