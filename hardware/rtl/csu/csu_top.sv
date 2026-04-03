@@ -94,6 +94,7 @@ module csu_top (
     output logic                                l1_ifmap_pop_o, l1_ifmap_reload_o,
     input  logic                                l1_ifmap_empty_i, l1_ifmap_full_i,
     input  logic                                conv_row_has_fed_i, conv_win_has_fed_i,
+    output logic [HALFWORD_W-1:0]               csu_l1_ifmap_mask_o,
 
     output logic                                l1_wgt_pop_o, l1_wgt_reload_o,
     input  logic                                l1_wgt_empty_i, l1_wgt_almost_full_i,
@@ -142,6 +143,21 @@ module csu_top (
 
 
     logic update_active_q;
+
+    // 新增一个专门给 L1 阵列的掩码信号
+    logic [15:0] auto_l1_col_mask;
+
+    // 根据有效输出宽度，自动生成 0 拍延迟的温度计码 (Thermometer Code)
+    always_comb begin
+        auto_l1_col_mask = '0;
+        for (int i = 0; i < 16; i++) begin
+            if (16'(i) < (cfg.activate_col  << 1 )) begin// must times 2 to restore the systolic array activate col
+                auto_l1_col_mask[i] = 1'b1;
+            end
+        end
+    end
+
+    assign      csu_l1_ifmap_mask_o = auto_l1_col_mask;
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) update_active_q <= 1'b0;

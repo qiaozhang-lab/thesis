@@ -1,0 +1,75 @@
+@verdi rc file Version 1.0
+[General]
+VerdiVersion = Verdi3_L-2016.06-1
+[KeyNote]
+Line1 = Automatic Backup 0
+[TestBench]
+ConstrViewShow = 0
+InherViewShow = 0
+FSDBMsgShow = 0
+AnnotationShow = 0
+powerDumped = 0
+[hb]
+postSimFile = /home/qiaozhang/MyProgram/thesis/hardware/sim/core_top.fsdb
+syncTime = 2570000
+viewport = 63 24 1857 1056 608 355 70 1855
+activeNode = "tb_core_top.u_core.u_compute"
+activeScope = "tb_core_top.u_core.u_compute"
+activeFile = "../rtl/compute/compute_top/compute_top.sv"
+interactiveMode = False
+viewType = Source
+simulatorMode = False
+sourceBeginLine = 21
+baMode = False
+srcLineNum = True
+syncSignal = False
+traceMode = Hierarchical
+showTraceInSchema = True
+paMode = False
+funcMode = False
+traceCrossHier = True
+DnDtraceCrossHierOnly = True
+traceIncTopPort = False
+leadingZero = False
+signalPane = False
+Scope1 = "tb_core_top.u_core.u_compute"
+Scope2 = "tb_core_top.u_core"
+Scope3 = "tb_core_top.u_core.u_memory.u_l1_ifmap"
+Scope4 = "tb_core_top.u_core.u_memory.u_l1_bias"
+Scope5 = "tb_core_top.u_core.u_memory"
+Scope6 = "tb_core_top"
+multipleSelection = 1 36 5 0 0
+sdfCheckUndef = FALSE
+simFlow = FALSE
+[hb.sourceTab.1]
+scope = tb_core_top.u_core.u_compute
+File = /home/qiaozhang/MyProgram/thesis/hardware/rtl/compute/compute_top/compute_top.sv
+Line = 22
+[imp.design1]
+dbEnum =  oh
+invokeDir = /home/qiaozhang/MyProgram/thesis/hardware/sim
+design = DebussyLib
+hostCommand = hostCommand -sv -f ./filelist.f -top tb_core_top
+topName = tb_core_top
+[nMemoryManager]
+FsdbFile = /home/qiaozhang/MyProgram/thesis/hardware/sim/core_top.fsdb
+UserActionNum = 0
+nMemWindowNum = 0
+[wave.0]
+viewPort = 0 28 1857 513 233 65
+SessionFile = /home/qiaozhang/MyProgram/thesis/hardware/sim/verdiLog/novas_autosave.ses.wave.0
+displayGrid = FALSE
+hierarchicalName = FALSE
+snap = TRUE
+displayLeadingZeros = FALSE
+fixDelta = FALSE
+displayCursorMarker = FALSE
+autoUpdate = FALSE
+highlightGlitchs = FALSE
+waveformSync = FALSE
+displayErrors = TRUE
+displayMsgSymbols = TRUE
+showMsgDescriptions = TRUE
+autoFit = FALSE
+displayDeltaY = FALSE
+centerCursor = FALSE

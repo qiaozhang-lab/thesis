@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 11:12:46
- * @LastEditTime: 2026-04-01 21:35:47
+ * @LastEditTime: 2026-04-03 10:07:41
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/memory_top.sv
@@ -56,6 +56,7 @@ module memory_top (
     input  logic                                fc_mode_i,
     input  logic [KERNEL_WIDTH-1:0]             kernel_w_i,
     input  logic [KERNEL_WIDTH-1:0]             kernel_h_i,
+    input  logic [HALFWORD_W-1:0]               csu_l1_ifmap_mask_i,
 
     // Weight 路径控制
     input  logic                                csu_l2_wgt_rd_en_i,
@@ -191,7 +192,7 @@ module memory_top (
         .skew_en_i(1'b1), // 默认开启脉动对齐
         .kernel_w_i(kernel_w_i),
         .kernel_h_i(kernel_h_i),
-        .l1_ifmap_mask_i(csu_ifmap_col_mask_i[BANK_NUM_W-1:0]), // 截取前 16 位给阵列
+        .l1_ifmap_mask_i(csu_l1_ifmap_mask_i),
         .conv_row_has_fed_o(conv_row_has_fed_o),
         .conv_win_has_fed_o(conv_win_has_fed_o),
         .pop_i(csu_l1_ifmap_pop_i),
@@ -229,12 +230,12 @@ module memory_top (
         .clk_i(clk_i),
         .rst_async_n_i(rst_async_n_i),
         .l2_bias_valid_i(csu_l2_bias_rd_en_i),
-        .l2_bias_we_i(csu_ifmap_col_mask_i[L1_BIAS_WIDTH-1:0]), // 借用 col_mask 作为写入掩码
+        .l2_bias_we_i(csu_l1_ifmap_mask_i),
         .l2_bias_data_i(l2_bias_data_vec_w),
         .l1_bias_full_o(l1_bias_full_o),
         .l1_bias_empty_o(l1_bias_empty_o),
         .preload_pulse_i(csu_l1_bias_pop_i),
-        .preload_mask_i(csu_ifmap_col_mask_i[L1_BIAS_WIDTH-1:0]),
+        .preload_mask_i(csu_l1_ifmap_mask_i),
         .l1_bias_data_o(bias_data_o)
     );
 

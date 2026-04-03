@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 14:46:40
- * @LastEditTime: 2026-04-01 22:23:29
+ * @LastEditTime: 2026-04-03 09:55:09
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/core/core_top.sv
@@ -115,6 +115,7 @@ module core_top (
 
     logic l1_bias_pop_w;
     logic l1_bias_empty_w, l1_bias_full_w;
+    logic [HALFWORD_W-1:0]                      csu_l1_ifmap_mask_w;
 
     // 从 CSU 导出的硬件滑窗参数 (供给 Memory Top 控制 Shift Reg)
     logic[KERNEL_WIDTH-1:0]                    kernel_w_w;
@@ -188,6 +189,7 @@ module core_top (
         .l1_ifmap_full_i        (l1_ifmap_full_w),
         .conv_row_has_fed_i     (conv_row_has_fed_w),
         .conv_win_has_fed_i     (conv_win_has_fed_w),
+        .csu_l1_ifmap_mask_o    (csu_l1_ifmap_mask_w),
 
         .l1_wgt_pop_o           (l1_wgt_pop_w),
         .l1_wgt_reload_o        (l1_wgt_reload_w),
@@ -239,6 +241,7 @@ module core_top (
         .fc_mode_i              (fc_mode_w),
         .kernel_w_i             (kernel_w_w),
         .kernel_h_i             (kernel_h_w),
+        .csu_l1_ifmap_mask_i    (csu_l1_ifmap_mask_w),
 
         .csu_l2_wgt_rd_en_i     (csu_l2_wgt_rd_en_w),
         .csu_l2_wgt_rd_addr_i   (csu_l2_wgt_rd_addr_w),

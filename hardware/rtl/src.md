@@ -406,10 +406,11 @@ endmodule
 
 ## Core
 ```systemverilog
+
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 14:46:40
- * @LastEditTime: 2026-04-01 14:46:42
+ * @LastEditTime: 2026-04-03 09:55:09
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/core/core_top.sv
@@ -523,6 +524,7 @@ module core_top (
 
     logic l1_bias_pop_w;
     logic l1_bias_empty_w, l1_bias_full_w;
+    logic [HALFWORD_W-1:0]                      csu_l1_ifmap_mask_w;
 
     // 从 CSU 导出的硬件滑窗参数 (供给 Memory Top 控制 Shift Reg)
     logic[KERNEL_WIDTH-1:0]                    kernel_w_w;
@@ -584,7 +586,7 @@ module core_top (
         .csu_ofmap_rd_addr_o    (csu_ofmap_rd_addr_w),
         .ofmap_rd_data_i        (ofmap_rd_data_w),
 
-        // 参数投射 (需在 CSU 补充这些 Output)
+        // 参数投射
         .kernel_w_o             (kernel_w_w),
         .kernel_h_o             (kernel_h_w),
         .is_multi_ic_o          (is_multi_ic_w),
@@ -596,6 +598,7 @@ module core_top (
         .l1_ifmap_full_i        (l1_ifmap_full_w),
         .conv_row_has_fed_i     (conv_row_has_fed_w),
         .conv_win_has_fed_i     (conv_win_has_fed_w),
+        .csu_l1_ifmap_mask_o    (csu_l1_ifmap_mask_w),
 
         .l1_wgt_pop_o           (l1_wgt_pop_w),
         .l1_wgt_reload_o        (l1_wgt_reload_w),
@@ -647,6 +650,7 @@ module core_top (
         .fc_mode_i              (fc_mode_w),
         .kernel_w_i             (kernel_w_w),
         .kernel_h_i             (kernel_h_w),
+        .csu_l1_ifmap_mask_i    (csu_l1_ifmap_mask_w),
 
         .csu_l2_wgt_rd_en_i     (csu_l2_wgt_rd_en_w),
         .csu_l2_wgt_rd_addr_i   (csu_l2_wgt_rd_addr_w),
@@ -726,6 +730,7 @@ module core_top (
     );
 
 endmodule : core_top
+
 ```
 
 ## Compute
@@ -893,7 +898,7 @@ endmodule : compute_top
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 11:12:46
- * @LastEditTime: 2026-04-01 14:03:50
+ * @LastEditTime: 2026-04-03 10:07:41
  * @LastEditors: Qiao Zhang
  * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/memory_top.sv
@@ -948,6 +953,7 @@ module memory_top (
     input  logic                                fc_mode_i,
     input  logic [KERNEL_WIDTH-1:0]             kernel_w_i,
     input  logic [KERNEL_WIDTH-1:0]             kernel_h_i,
+    input  logic [HALFWORD_W-1:0]               csu_l1_ifmap_mask_i,
 
     // Weight 路径控制
     input  logic                                csu_l2_wgt_rd_en_i,
@@ -1083,7 +1089,7 @@ module memory_top (
         .skew_en_i(1'b1), // 默认开启脉动对齐
         .kernel_w_i(kernel_w_i),
         .kernel_h_i(kernel_h_i),
-        .l1_ifmap_mask_i(csu_ifmap_col_mask_i[BANK_NUM_W-1:0]), // 截取前 16 位给阵列
+        .l1_ifmap_mask_i(csu_l1_ifmap_mask_i),
         .conv_row_has_fed_o(conv_row_has_fed_o),
         .conv_win_has_fed_o(conv_win_has_fed_o),
         .pop_i(csu_l1_ifmap_pop_i),
@@ -1121,16 +1127,17 @@ module memory_top (
         .clk_i(clk_i),
         .rst_async_n_i(rst_async_n_i),
         .l2_bias_valid_i(csu_l2_bias_rd_en_i),
-        .l2_bias_we_i(csu_ifmap_col_mask_i[L1_BIAS_WIDTH-1:0]), // 借用 col_mask 作为写入掩码
+        .l2_bias_we_i(csu_l1_ifmap_mask_i),
         .l2_bias_data_i(l2_bias_data_vec_w),
         .l1_bias_full_o(l1_bias_full_o),
         .l1_bias_empty_o(l1_bias_empty_o),
         .preload_pulse_i(csu_l1_bias_pop_i),
-        .preload_mask_i({L1_BIAS_WIDTH{1'b1}}),
+        .preload_mask_i(csu_l1_ifmap_mask_i),
         .l1_bias_data_o(bias_data_o)
     );
 
 endmodule : memory_top
+
 ```
 
 ### L1 Memory
@@ -2138,7 +2145,6 @@ endmodule : l2memory_weight_buffer
 
 ## CSU
 ### CSU TOP
-```systemverilog
 
 /**
  * @Author: Qiao Zhang
@@ -2236,6 +2242,7 @@ module csu_top (
     output logic                                l1_ifmap_pop_o, l1_ifmap_reload_o,
     input  logic                                l1_ifmap_empty_i, l1_ifmap_full_i,
     input  logic                                conv_row_has_fed_i, conv_win_has_fed_i,
+    output logic [HALFWORD_W-1:0]               csu_l1_ifmap_mask_o,
 
     output logic                                l1_wgt_pop_o, l1_wgt_reload_o,
     input  logic                                l1_wgt_empty_i, l1_wgt_almost_full_i,
@@ -2284,6 +2291,21 @@ module csu_top (
 
 
     logic update_active_q;
+
+    // 新增一个专门给 L1 阵列的掩码信号
+    logic [15:0] auto_l1_col_mask;
+
+    // 根据有效输出宽度，自动生成 0 拍延迟的温度计码 (Thermometer Code)
+    always_comb begin
+        auto_l1_col_mask = '0;
+        for (int i = 0; i < 16; i++) begin
+            if (16'(i) < (cfg.activate_col  << 1 )) begin// must times 2 to restore the systolic array activate col
+                auto_l1_col_mask[i] = 1'b1;
+            end
+        end
+    end
+
+    assign      csu_l1_ifmap_mask_o = auto_l1_col_mask;
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) update_active_q <= 1'b0;
@@ -2600,6 +2622,7 @@ module csu_top (
     );
 
 endmodule : csu_top
+
 
 ```
 ### agu_l2
