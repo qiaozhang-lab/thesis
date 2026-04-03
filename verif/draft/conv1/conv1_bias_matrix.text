@@ -1,8 +1,0 @@
-matrix_6x4 = [
-    [0xfffff662],
-    [0x000010d7],
-    [0x000008b9],
-    [0x0000055c],
-    [0xfffffde2],
-    [0xffffeeed]
-]

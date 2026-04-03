@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-15 20:00:35
- * @LastEditTime: 2026-03-25 13:32:51
+ * @LastEditTime: 2026-04-02 18:52:18
  * @LastEditors: Qiao Zhang
  * @Description: Memory Unit definitions(Data types, Constant, ...) in the memory project
  * @FilePath: /thesis/hardware/rtl/include/def_memory.sv
@@ -30,39 +30,50 @@
         parameter int BANK_NUM_H   = 16; // 16 Banks for Height/Weight/Bias
         parameter int BANK_WIDTH_W = $clog2(BANK_NUM_W); // 4 bits
         parameter int BANK_WIDTH_H = $clog2(BANK_NUM_H); // 4 bits
-        parameter int IFMAP_NUM_W  = BANK_NUM_W + MAX_KERNEL_W; // 24 banks for width of l1 ifmap buffer
-        parameter int IFMAP_FIFO_H = MAX_KERNEL_H;
 
         // ==========================================
-        // 3. L2 SRAM Depths (Per Bank)
+        // 3. L2 SRAM BANK
+        // ==========================================
+        // Example Depths for Edge AI (Customizable)
+        parameter int L2_IFMAP_BANK     = BANK_NUM_W + MAX_KERNEL_W -1; // 23 banks for width of l1 ifmap buffer
+        parameter int L2_OFMAP_BANK     = 16;
+        parameter int L2_WEIGHT_BANK    = 16;
+        parameter int L2_BIAS_BANK      = 16;
+        parameter int L2_IFMAP_BANK_AW  = $clog2(L2_IFMAP_BANK);
+        parameter int L2_OFMAP_BANK_AW  = $clog2(L2_OFMAP_BANK);
+        parameter int L2_WEIGHT_BANK_AW = $clog2(L2_WEIGHT_BANK);
+        parameter int L2_BIAS_BANK_AW   = $clog2(L2_BIAS_BANK);
+
+        // ==========================================
+        // 4. L2 SRAM Depths (Per Bank)
         // ==========================================
         // Example Depths for Edge AI (Customizable)
         parameter int L2_IFMAP_DEPTH  = 1024;
+        parameter int L2_OFMAP_DEPTH  = 16;
         parameter int L2_WEIGHT_DEPTH = 1024;
-        parameter int L2_BIAS_DEPTH   = 64;
-        parameter int L2_OFMAP_DEPTH  = 1024;
+        parameter int L2_BIAS_DEPTH   = 16;
 
         // ==========================================
-        // 4. L2 SRAM Address Widths
+        // 5. L2 SRAM Address Widths
         // ==========================================
         parameter int L2_IFMAP_AW  = $clog2(L2_IFMAP_DEPTH);
+        parameter int L2_OFMAP_AW  = $clog2(L2_OFMAP_DEPTH);
         parameter int L2_WEIGHT_AW = $clog2(L2_WEIGHT_DEPTH);
         parameter int L2_BIAS_AW   = $clog2(L2_BIAS_DEPTH);
-        parameter int L2_OFMAP_AW  = $clog2(L2_OFMAP_DEPTH);
 
         // ==========================================
-        // 5. L1 SRAM Depths
+        // 6. L1 SRAM Depths
         // ==========================================
         // Example Depths for Edge AI (Customizable)
         parameter int L1_IFMAP_DEPTH  = MAX_KERNEL_H; // 8
-        parameter int L1_IFMAP_WIDTH  = BANK_NUM_W + MAX_KERNEL_W -1; // 24 banks for width of l1 ifmap buffer
+        parameter int L1_IFMAP_WIDTH  = BANK_NUM_W + MAX_KERNEL_W -1; // 23 banks for width of l1 ifmap buffer
         parameter int L1_BIAS_DEPTH   = BANK_NUM_H; // 16
         parameter int L1_BIAS_WIDTH   = BANK_NUM_W; // 16
         parameter int L1_WEIGHT_WIDTH = BANK_NUM_H;
-        parameter int L1_WEIGHT_DEPTH = 16;
+        parameter int L1_WEIGHT_DEPTH = 64;
 
         // ==========================================
-        // 6. L1 SRAM Address Widths
+        // 7. L1 SRAM Address Widths
         // ==========================================
         parameter int L1_IFMAP_AW  = $clog2(L1_IFMAP_DEPTH);
         parameter int L1_WEIGHT_AW = $clog2(L1_WEIGHT_DEPTH);

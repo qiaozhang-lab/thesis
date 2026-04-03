@@ -69,50 +69,115 @@ module tb_csu_l1_sync_ctrl;
     // 2. 模块例化
     // =========================================================
     csu_l1_sync_ctrl u_csu (
-        .clk_i(clk), .rst_async_n_i(rst_n),
-        .start_pulse_i(start_pulse_i), .fc_mode_i(fc_mode_i),
-        .fc_cycles_num_i(fc_cycles_num_i), .kernel_w_i(kernel_w_i), .kernel_h_i(kernel_h_i),
-        .is_multi_input_channels_i(is_multi_input_channels_i), .conv_multi_win_num_i(conv_multi_win_num_i),
-        .is_last_layer_compute_i(is_last_layer_compute_i), .l1_switch_done_i(l1_switch_done_i),
-        .l1_bias_empty_i(l1_bias_empty), .l1_bias_full_i(l1_bias_full), .l1_bias_pop_o(l1_bias_pop),
-        .l1_weight_empty_i(l1_weight_empty), .l1_weight_pop_o(l1_weight_pop), .l1_weight_reload_o(l1_weight_reload),
-        .l1_ifmap_empty_i(l1_ifmap_empty), .l1_ifmap_pop_o(l1_ifmap_pop), .l1_ifmap_reload_o(l1_ifmap_reload),
-        .conv_row_has_fed_i(conv_row_has_fed), .conv_win_has_fed_i(conv_win_has_fed),
-        .compute_preload_o(compute_preload), .compute_drain_o(compute_drain),
-        .compute_win_done_o(compute_win_done), .compute_wb_start_o(compute_wb_start),
-        .compute_wb_done_i(compute_wb_done), .compute_done_o(compute_done), .busy_o(csu_busy)
+        .clk_i(clk),
+        .rst_async_n_i(rst_n),
+
+        .start_pulse_i(start_pulse_i),
+        .fc_mode_i(fc_mode_i),
+        .fc_cycles_num_i(fc_cycles_num_i),
+        .kernel_w_i(kernel_w_i),
+        .kernel_h_i(kernel_h_i),
+        .is_multi_input_channels_i(is_multi_input_channels_i),
+        .conv_multi_win_num_i(conv_multi_win_num_i),
+        .is_last_layer_compute_i(is_last_layer_compute_i),
+
+        .l1_switch_done_i(l1_switch_done_i),
+
+        .l1_bias_empty_i(l1_bias_empty),
+        .l1_bias_full_i(l1_bias_full),
+        .l1_bias_pop_o(l1_bias_pop),
+        .l1_weight_empty_i(l1_weight_empty),
+        .l1_weight_pop_o(l1_weight_pop),
+        .l1_weight_reload_o(l1_weight_reload),
+        .l1_ifmap_empty_i(l1_ifmap_empty),
+        .l1_ifmap_pop_o(l1_ifmap_pop),
+        .l1_ifmap_reload_o(l1_ifmap_reload),
+        .conv_row_has_fed_i(conv_row_has_fed),
+        .conv_win_has_fed_i(conv_win_has_fed),
+
+        .compute_preload_o(compute_preload),
+        .compute_drain_o(compute_drain),
+        .compute_win_done_o(compute_win_done),
+        .compute_wb_start_o(compute_wb_start),
+        .compute_wb_done_i(compute_wb_done),
+        .compute_done_o(compute_done),
+        .busy_o(csu_busy)
     );
 
     l1memory_bias_buffer u_l1_bias (
-        .clk_i(clk), .rst_async_n_i(rst_n), .l2_bias_valid_i(l2_bias_valid), .l2_bias_we_i(16'hFFFF),
-        .l2_bias_data_i(l2_bias_data), .l1_bias_full_o(l1_bias_full), .l1_bias_empty_o(l1_bias_empty),
-        .preload_pulse_i(l1_bias_pop), .preload_mask_i(16'hFFFF), .l1_bias_data_o(l1_bias_data)
+        .clk_i(clk),
+        .rst_async_n_i(rst_n),
+        .l2_bias_valid_i(l2_bias_valid),
+        .l2_bias_we_i(16'hFFFF),
+        .l2_bias_data_i(l2_bias_data),
+        .l1_bias_full_o(l1_bias_full),
+        .l1_bias_empty_o(l1_bias_empty),
+        .preload_pulse_i(l1_bias_pop),
+        .preload_mask_i(16'hFFFF),
+        .l1_bias_data_o(l1_bias_data)
     );
 
     l1memory_weight_buffer u_l1_weight (
-        .clk_i(clk), .rst_async_n_i(rst_n), .fc_mode_i(fc_mode_i), .skew_en_i(1'b1), .reload_i(l1_weight_reload),
-        .pop_i(l1_weight_pop), .l1_weight_mask_i(16'hFFFF), .l2_weight_valid_i(l2_weight_valid), .l2_weight_we_i(16'hFFFF),
-        .l2_weight_data_i(l2_weight_data), .l1_weight_almost_full_o(l1_weight_almost_full), .l1_weight_empty_o(l1_weight_empty),
-        .weight_valid_o(l1_weight_valid), .weight_data_o(l1_weight_data)
+        .clk_i(clk),
+        .rst_async_n_i(rst_n),
+        .fc_mode_i(fc_mode_i),
+        .skew_en_i(1'b1),
+        .reload_i(l1_weight_reload),
+        .pop_i(l1_weight_pop),
+        .l1_weight_mask_i(16'hFFFF),
+        .l2_weight_valid_i(l2_weight_valid),
+        .l2_weight_we_i(16'hFFFF),
+        .l2_weight_data_i(l2_weight_data),
+        .l1_weight_almost_full_o(l1_weight_almost_full),
+        .l1_weight_empty_o(l1_weight_empty),
+        .weight_valid_o(l1_weight_valid),
+        .weight_data_o(l1_weight_data)
     );
 
     l1memory_ifmap_buffer u_l1_ifmap (
-        .clk_i(clk), .rst_async_n_i(rst_n), .fc_mode_i(fc_mode_i), .skew_en_i(1'b1), .kernel_w_i(kernel_w_i),
-        .kernel_h_i(kernel_h_i), .l1_ifmap_mask_i(tb_ifmap_mask), .pop_i(l1_ifmap_pop), .reload_i(l1_ifmap_reload),
-        .is_multi_input_channels_i(1'b0), .conv_row_has_fed_o(conv_row_has_fed), .conv_win_has_fed_o(conv_win_has_fed),
-        .l2_ifmap_valid_i(l2_ifmap_valid), .l2_ifmap_we_i(23'h7FFFFF), .l2_ifmap_data_i(l2_ifmap_data),
-        .l1_ifmap_full_o(l1_ifmap_full), .l1_ifmap_empty_o(l1_ifmap_empty), .ifmap_valid_o(l1_ifmap_valid), .ifmap_data_o(l1_ifmap_data)
+        .clk_i(clk),
+        .rst_async_n_i(rst_n),
+        .fc_mode_i(fc_mode_i),
+        .skew_en_i(1'b1),
+        .kernel_w_i(kernel_w_i),
+        .kernel_h_i(kernel_h_i),
+        .l1_ifmap_mask_i(tb_ifmap_mask),
+        .pop_i(l1_ifmap_pop),
+        .reload_i(l1_ifmap_reload),
+        .is_multi_input_channels_i(1'b0),
+        .conv_row_has_fed_o(conv_row_has_fed),
+        .conv_win_has_fed_o(conv_win_has_fed),
+        .l2_ifmap_valid_i(l2_ifmap_valid),
+        .l2_ifmap_we_i(23'h7FFFFF),
+        .l2_ifmap_data_i(l2_ifmap_data),
+        .l1_ifmap_full_o(l1_ifmap_full),
+        .l1_ifmap_empty_o(l1_ifmap_empty),
+        .ifmap_valid_o(l1_ifmap_valid),
+        .ifmap_data_o(l1_ifmap_data)
     );
 
     // 【核心修复 2：彻底连接 broadcast_feature_i 为 l1_ifmap_data[0]】
     compute_top u_compute_top (
-        .clk_i(clk), .rst_async_n_i(rst_n), .fc_mode_i(fc_mode_i),
-        .broadcast_feature_i(l1_ifmap_data[0]),
+        .clk_i(clk),
+        .rst_async_n_i(rst_n),
+
+        .fc_mode_i(fc_mode_i),
         .has_relu_i(1'b1),
-        .has_scale_i(1'b1), .shift_num_i(8'd8), .preload_i(compute_preload),
-        .drain_en_i(compute_drain), .bias_i(l1_bias_data), .din_north_valid_i(l1_ifmap_valid), .din_north_ready_o(),
-        .din_north_data_i(l1_ifmap_data), .din_west_valid_i(l1_weight_valid), .din_west_ready_o(),
-        .din_west_data_i(l1_weight_data), .final_valid_o(final_valid_o), .final_data_o(final_data_o)
+        .has_scale_i(1'b1),
+        .shift_num_i(8'd8),
+        .preload_i(compute_preload),
+        .drain_en_i(compute_drain),
+
+        .broadcast_feature_i(l1_ifmap_data[0]),
+        .bias_i(l1_bias_data),
+        .din_north_valid_i(l1_ifmap_valid),
+        .din_north_ready_o(),
+        .din_north_data_i(l1_ifmap_data),
+        .din_west_valid_i(l1_weight_valid),
+        .din_west_ready_o(),
+        .din_west_data_i(l1_weight_data),
+        .final_valid_o(final_valid_o),
+        .final_data_o(final_data_o)
     );
 
     // =========================================================

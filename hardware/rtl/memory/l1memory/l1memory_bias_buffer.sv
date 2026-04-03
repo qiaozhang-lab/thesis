@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-23 19:25:21
- * @LastEditTime: 2026-03-29 16:58:58
+ * @LastEditTime: 2026-03-31 14:37:32
  * @LastEditors: Qiao Zhang
  * @Description: L1 Bias Buffer (Masked Prefetch Vector FIFO).
  *               - Implements a First-Word Fall-Through (FWFT) FIFO to provide zero-latency data for the Compute Top.
@@ -21,7 +21,7 @@ module l1memory_bias_buffer (
     // ============================================================
     // 1. L2 Write Interface (Push from L2 Memory / DMA)
     // ============================================================
-    // Global write enable from L2/CSU
+    // Global write enable from CSU
     input  logic                          l2_bias_valid_i,
     // Per-channel write mask (16-bit)
     input  logic [L1_BIAS_WIDTH-1:0]      l2_bias_we_i,

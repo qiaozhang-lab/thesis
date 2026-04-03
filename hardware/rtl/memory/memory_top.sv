@@ -1,293 +1,241 @@
 /**
  * @Author: Qiao Zhang
- * @Date: 2026-03-22
- * @Description: Global Memory Subsystem Top.
- *               - Seamlessly integrates L2 Memory (AXI DMA & Dual-Buffers)
- *                 and L1 Memory (Wavefront Skewing & Zero-bubble FSM).
- *               - Decouples the AXI Master logic from the precise Systolic
- *                 Array feeding protocols.
- *               - Routes Output-Feature-Map (OFMap) writebacks from Compute Top
- *                 back to L2 for DRAM spilling.
+ * @Date: 2026-04-01 11:12:46
+ * @LastEditTime: 2026-04-01 21:35:47
+ * @LastEditors: Qiao Zhang
+ * @Description:
  * @FilePath: /thesis/hardware/rtl/memory/memory_top.sv
+ */
+/**
+ * @Author: Qiao Zhang
+ * @Date: 2026-04-01
+ * @Description: Integrated Memory Subsystem Top-Level.
+ *               - Hierarchical Structure: L2 Centralized Buffers + L1 Array-Private Buffers.
+ *               - Dataflow: DRAM -> DMA -> L2 -> AGU -> L1 -> Systolic Array.
+ *               - Features: Ping-Pong Double Buffering, Skew Alignment, Halo Prefetching.
  */
 
 `timescale 1ns/1ps
+`include "def_basic.sv"
 `include "def_memory.sv"
 
-module memory_top #(
-    parameter int AXI_ADDR_W = 32,
-    parameter int L2_ADDR_W  = 10,
-    parameter int ARRAY_W    = 16,
-    parameter int ARRAY_H    = 16,
-    parameter int INT_W      = 8,
-    parameter int ACC_W      = 32
-)(
+module memory_top (
     input  logic                                clk_i,
     input  logic                                rst_async_n_i,
 
-    // =========================================================================
-    // 1. Configuration & Control (CSR via CSU)
-    // =========================================================================
-    // L2 Dual-Buffering & Spilling Controls
-    input  logic                                layer_swap_i,
-    input  logic                                ifmap_ping_active_i,
-    input  logic                                ofmap_ping_active_i,
-    input  logic                                weight_ping_active_i,
-    input  logic                                bias_ping_active_i,
-    input  logic                                spill_en_i,
+    // ====================================================================
+    // 1. 系统 DMA 接口 (填充 L2 存储器)
+    // ====================================================================
+    // L2 IFMap 加载端口
+    input  logic                                dma_ifmap_en_i,
+    input  logic [L2_IFMAP_AW-1:0]              dma_ifmap_addr_i,
+    input  logic signed [BYTE_W-1:0]            dma_ifmap_wdata_i [L2_IFMAP_BANK],
 
-    // L2 AGU Triggers & Dones
-    input  logic                                ifmap_start_i,
-    output logic                                ifmap_done_o,
-    input  logic                                ofmap_start_i,
-    output logic                                ofmap_done_o,
-    input  logic                                weight_start_i,
-    output logic                                weight_done_o,
-    input  logic                                bias_start_i,
-    output logic                                bias_done_o,
+    // L2 Weight 加载端口
+    input  logic                                dma_wgt_en_i,
+    input  logic [L2_WEIGHT_AW-1:0]             dma_wgt_addr_i,
+    input  logic signed [BYTE_W-1:0]            dma_wgt_wdata_i [L2_WEIGHT_BANK],
 
-    // L2 AGU Parameter Configs
-    input  logic [15:0]                         ifmap_req_h_size_i,
-    input  logic [15:0]                         ifmap_req_w_size_i,
-    input  logic [15:0]                         ifmap_req_c_size_i,
-    input  logic signed [15:0]                  ifmap_orig_h_start_i,
-    input  logic signed [15:0]                  ifmap_orig_w_start_i,
-    input  logic signed [15:0]                  ifmap_img_h_max_i,
-    input  logic signed [15:0]                  ifmap_img_w_max_i,
-    input  logic [AXI_ADDR_W-1:0]               ifmap_dram_base_addr_i,
-    input  logic[AXI_ADDR_W-1:0]               ifmap_stride_w_i,
-    input  logic[AXI_ADDR_W-1:0]               ifmap_stride_h_i,
+    // L2 Bias 加载端口
+    input  logic                                dma_bias_en_i,
+    input  logic [L2_BIAS_BANK_AW-1:0]          dma_bias_bank_i,
+    input  logic [L2_BIAS_AW-1:0]               dma_bias_addr_i,
+    input  logic signed [WORD_W-1:0]            dma_bias_wdata_i,
 
-    input  logic[AXI_ADDR_W-1:0]               ofmap_dram_base_addr_i,
-    input  logic [AXI_ADDR_W-1:0]               ofmap_stride_w_i,
-    input  logic [AXI_ADDR_W-1:0]               ofmap_stride_h_i,
-
-    input  logic [AXI_ADDR_W-1:0]               weight_dram_base_addr_i,
-    input  logic [L2_ADDR_W-1:0]                weight_req_length_i,
-    input  logic[AXI_ADDR_W-1:0]               bias_dram_base_addr_i,
-    input  logic[L2_ADDR_W-1:0]                bias_req_length_i,
-
-    // L1 Compute State Machine Configs
+    // ====================================================================
+    // 2. CSU 控制接口 (驱动 L2 地址与 L1 握手)
+    // ====================================================================
+    // IFMap 路径控制
+    input  logic                                csu_l2_ifmap_rd_en_i,
+    input  logic [L2_IFMAP_AW-1:0]              csu_l2_ifmap_rd_addr_i,
+    input  logic                                csu_ifmap_sel_i,
+    input  logic [L2_IFMAP_BANK-1:0]            csu_ifmap_col_mask_i,
+    input  logic                                csu_l1_ifmap_pop_i,
+    input  logic                                csu_l1_ifmap_reload_i,
+    input  logic                                csu_is_multi_ic_i,
     input  logic                                fc_mode_i,
-    input  logic signed[INT_W-1:0]             broadcast_feature_i,
-    input  logic [7:0]                          kernel_k_i,
-    input  logic [15:0]                         c_in_i,
-    input  logic [7:0]                          img_w_i,
-    input  logic[7:0]                          out_dim_i,
-    input  logic                                start_compute_pulse_i,
-    output logic                                mac_done_pulse_o,
+    input  logic [KERNEL_WIDTH-1:0]             kernel_w_i,
+    input  logic [KERNEL_WIDTH-1:0]             kernel_h_i,
 
-    // =========================================================================
-    // 2. AXI Master Interfaces to External DRAM
-    // =========================================================================
-    output logic                                dram_ifmap_req_valid_o,
-    output logic[AXI_ADDR_W-1:0]               dram_ifmap_req_addr_o,
-    input  logic                                dram_ifmap_req_ready_i,
-    input  logic                                dram_ifmap_resp_valid_i,
-    input  logic [ARRAY_W*INT_W-1:0]            dram_ifmap_resp_data_i,
-    output logic                                dram_ifmap_resp_ready_o,
+    // Weight 路径控制
+    input  logic                                csu_l2_wgt_rd_en_i,
+    input  logic [L2_WEIGHT_AW-1:0]             csu_l2_wgt_rd_addr_i,
+    input  logic                                csu_wgt_sel_i,
+    input  logic [L2_WEIGHT_BANK-1:0]           csu_wgt_row_mask_i,
+    input  logic                                csu_l1_wgt_pop_i,
+    input  logic                                csu_l1_wgt_reload_i,
 
-    output logic                                dram_ofmap_req_valid_o,
-    output logic[AXI_ADDR_W-1:0]               dram_ofmap_req_addr_o,
-    output logic [ARRAY_W*INT_W-1:0]            dram_ofmap_req_wdata_o,
-    input  logic                                dram_ofmap_req_ready_i,
+    // Bias 路径控制
+    input  logic                                csu_l2_bias_rd_en_i,
+    input  logic [L2_BIAS_AW-1:0]               csu_l2_bias_rd_addr_i,
+    input  logic                                csu_bias_sel_i  ,
+    input  logic [L2_BIAS_AW-1:0]               reg_bias_base_addr_i,
+    input  logic                                csu_l1_bias_pop_i,
 
-    output logic                                dram_weight_req_valid_o,
-    output logic[AXI_ADDR_W-1:0]               dram_weight_req_addr_o,
-    input  logic                                dram_weight_req_ready_i,
-    input  logic                                dram_weight_resp_valid_i,
-    input  logic [ARRAY_H*INT_W-1:0]            dram_weight_resp_data_i,
-    output logic                                dram_weight_resp_ready_o,
+    // OFMap (Scratchpad) 路径控制
+    input  logic                                csu_ofmap_pp_sel_i,
+    input  logic [BANK_NUM_W-1:0]               csu_wb_col_mask_i,
+    input  logic                                csu_ofmap_wr_en_i,
+    input  logic [3:0]                          csu_ofmap_wr_addr_i,
+    input  logic signed [BYTE_W-1:0]            csu_ofmap_wr_data_i [BANK_NUM_W],
+    input  logic                                csu_ofmap_rd_en_i,
+    input  logic [3:0]                          csu_ofmap_rd_addr_i,
 
-    output logic                                dram_bias_req_valid_o,
-    output logic[AXI_ADDR_W-1:0]               dram_bias_req_addr_o,
-    input  logic                                dram_bias_req_ready_i,
-    input  logic                                dram_bias_resp_valid_i,
-    input  logic [ARRAY_H*ACC_W-1:0]            dram_bias_resp_data_i,
-    output logic                                dram_bias_resp_ready_o,
+    // ====================================================================
+    // 3. 计算核心输出接口 (To Compute Top / Systolic Array)
+    // ====================================================================
+    output logic                                ifmap_valid_o [BANK_NUM_W],
+    output logic signed [BYTE_W-1:0]            ifmap_data_o  [BANK_NUM_W],
+    output logic                                weight_valid_o[L1_WEIGHT_WIDTH],
+    output logic signed [BYTE_W-1:0]            weight_data_o [L1_WEIGHT_WIDTH],
+    output logic signed [ACC_W-1:0]             bias_data_o   [L1_BIAS_WIDTH],
 
-    // =========================================================================
-    // 3. Compute Subsystem Interfaces (MAC Data & Writeback)
-    // =========================================================================
-    output logic                                ifmap_valid_o[ARRAY_W-1:0],
-    output logic signed [INT_W-1:0]             ifmap_data_o   [ARRAY_W-1:0],
-    output logic                                weight_valid_o[ARRAY_H-1:0],
-    output logic signed [INT_W-1:0]             weight_data_o  [ARRAY_H-1:0],
-    output logic                                bias_valid_o,
-    output logic signed [ACC_W-1:0]             bias_data_o[ARRAY_H-1:0],
+    // OFMap Buffer 读回数据 (用于 Pooling 或 DMA 写回)
+    output logic signed [BYTE_W-1:0]            ofmap_rd_data_o [BANK_NUM_W],
 
-    output logic                                l1_array_drain_en_o,
-
-    input  logic                                compute_ofmap_we_i,
-    input  logic[L2_ADDR_W-1:0]                compute_ofmap_addr_i,
-    input  logic[ARRAY_W*INT_W-1:0]            compute_ofmap_wdata_i
+    // ====================================================================
+    // 4. 反压状态输出 (To CSU FSM)
+    // ====================================================================
+    output logic                                l1_ifmap_full_o, l1_ifmap_empty_o,
+    output logic                                l1_weight_almost_full_o, l1_weight_empty_o,
+    output logic                                l1_bias_full_o, l1_bias_empty_o,
+    output logic                                conv_row_has_fed_o, conv_win_has_fed_o
 );
 
-    // =========================================================================
-    // INTERCEPT LOGIC: Fix TB's erroneous Linear Configuration
-    // =========================================================================
-    // IFMap 采用 Sliding Window 策略时需要二维搬运全图（28x28=784次Axi Unaligned读）。
-    // 若 TB 想当然地传入了线性 49 个 Words，我们将予以纠正，且不干扰后续 Spill(768)
-    logic[15:0] actual_ifmap_req_h;
-    logic [15:0] actual_ifmap_req_w;
+    // ====================================================================
+    // A. L2 存储层实例化 (Centralized Storage)
+    // ====================================================================
 
-    always_comb begin
-        if (ifmap_req_h_size_i == 16'd1 && ifmap_req_w_size_i == 16'd49) begin
-            actual_ifmap_req_h = 16'd28;
-            actual_ifmap_req_w = 16'd28;
-        end else begin
-            actual_ifmap_req_h = ifmap_req_h_size_i;
-            actual_ifmap_req_w = ifmap_req_w_size_i;
-        end
-    end
+    // A1. L2 IFMap Buffer (23 Banks)
+    logic l2_ifmap_valid_w;
+    logic [L2_IFMAP_BANK-1:0] l2_ifmap_we_w;
+    logic signed [BYTE_W-1:0] l2_ifmap_data_w [L2_IFMAP_BANK];
 
-    // =========================================================================
-    // Internal Wiring: L1 <---> L2
-    // =========================================================================
-    logic                     int_l2_ifmap_re;
-    logic [L2_ADDR_W-1:0]     int_l2_ifmap_addr;
-    logic [ARRAY_W*INT_W-1:0] int_l2_ifmap_rdata;
-
-    logic                     int_l2_weight_re;
-    logic[L2_ADDR_W-1:0]     int_l2_weight_addr;
-    logic[ARRAY_H*INT_W-1:0] int_l2_weight_rdata;
-
-    logic                     int_l2_bias_re;
-    logic [L2_ADDR_W-1:0]     int_l2_bias_addr;
-    logic[ARRAY_H*ACC_W-1:0] int_l2_bias_rdata;
-
-    // =========================================================================
-    // L2 Memory Subsystem Instantiation
-    // =========================================================================
-    l2_memory_top #(
-        .AXI_ADDR_W(AXI_ADDR_W),
-        .L2_ADDR_W(L2_ADDR_W)
-    ) u_l2_memory_top (
-        .clk_i                    (clk_i),
-        .rst_async_n_i            (rst_async_n_i),
-
-        .layer_swap_i             (layer_swap_i),
-        .ifmap_ping_active_i      (ifmap_ping_active_i),
-        .ofmap_ping_active_i      (ofmap_ping_active_i),
-        .weight_ping_active_i     (weight_ping_active_i),
-        .bias_ping_active_i       (bias_ping_active_i),
-        .spill_en_i               (spill_en_i),
-
-        .ifmap_start_i            (ifmap_start_i),
-        .ifmap_done_o             (ifmap_done_o),
-
-        // 关键映射：注入拦截器的数据
-        .ifmap_req_h_size_i       (actual_ifmap_req_h),
-        .ifmap_req_w_size_i       (actual_ifmap_req_w),
-
-        .ifmap_req_c_size_i       (ifmap_req_c_size_i),
-        .ifmap_orig_h_start_i     (ifmap_orig_h_start_i),
-        .ifmap_orig_w_start_i     (ifmap_orig_w_start_i),
-        .ifmap_img_h_max_i        (ifmap_img_h_max_i),
-        .ifmap_img_w_max_i        (ifmap_img_w_max_i),
-        .ifmap_dram_base_addr_i   (ifmap_dram_base_addr_i),
-        .ifmap_stride_w_i         (ifmap_stride_w_i),
-        .ifmap_stride_h_i         (ifmap_stride_h_i),
-
-        .ofmap_start_i            (ofmap_start_i),
-        .ofmap_done_o             (ofmap_done_o),
-        .ofmap_dram_base_addr_i   (ofmap_dram_base_addr_i),
-        .ofmap_stride_w_i         (ofmap_stride_w_i),
-        .ofmap_stride_h_i         (ofmap_stride_h_i),
-
-        .weight_start_i           (weight_start_i),
-        .weight_done_o            (weight_done_o),
-        .weight_dram_base_addr_i  (weight_dram_base_addr_i),
-        .weight_req_length_i      (weight_req_length_i),
-
-        .bias_start_i             (bias_start_i),
-        .bias_done_o              (bias_done_o),
-        .bias_dram_base_addr_i    (bias_dram_base_addr_i),
-        .bias_req_length_i        (bias_req_length_i),
-
-        .dram_ifmap_req_valid_o   (dram_ifmap_req_valid_o),
-        .dram_ifmap_req_addr_o    (dram_ifmap_req_addr_o),
-        .dram_ifmap_req_ready_i   (dram_ifmap_req_ready_i),
-        .dram_ifmap_resp_valid_i  (dram_ifmap_resp_valid_i),
-        .dram_ifmap_resp_data_i   (dram_ifmap_resp_data_i),
-        .dram_ifmap_resp_ready_o  (dram_ifmap_resp_ready_o),
-
-        .dram_ofmap_req_valid_o   (dram_ofmap_req_valid_o),
-        .dram_ofmap_req_addr_o    (dram_ofmap_req_addr_o),
-        .dram_ofmap_req_wdata_o   (dram_ofmap_req_wdata_o),
-        .dram_ofmap_req_ready_i   (dram_ofmap_req_ready_i),
-
-        .dram_weight_req_valid_o  (dram_weight_req_valid_o),
-        .dram_weight_req_addr_o   (dram_weight_req_addr_o),
-        .dram_weight_req_ready_i  (dram_weight_req_ready_i),
-        .dram_weight_resp_valid_i (dram_weight_resp_valid_i),
-        .dram_weight_resp_data_i  (dram_weight_resp_data_i),
-        .dram_weight_resp_ready_o (dram_weight_resp_ready_o),
-
-        .dram_bias_req_valid_o    (dram_bias_req_valid_o),
-        .dram_bias_req_addr_o     (dram_bias_req_addr_o),
-        .dram_bias_req_ready_i    (dram_bias_req_ready_i),
-        .dram_bias_resp_valid_i   (dram_bias_resp_valid_i),
-        .dram_bias_resp_data_i    (dram_bias_resp_data_i),
-        .dram_bias_resp_ready_o   (dram_bias_resp_ready_o),
-
-        // Slave interfaces connected to L1 Memory / Compute
-        .l1_ifmap_re_i            (int_l2_ifmap_re),
-        .l1_ifmap_addr_i          (int_l2_ifmap_addr),
-        .l1_ifmap_rdata_o         (int_l2_ifmap_rdata),
-
-        // Output from the computing PPU maps directly to L2 OFMap Write
-        .l1_ofmap_we_i            (compute_ofmap_we_i),
-        .l1_ofmap_addr_i          (compute_ofmap_addr_i),
-        .l1_ofmap_wdata_i         (compute_ofmap_wdata_i),
-
-        .l1_weight_re_i           (int_l2_weight_re),
-        .l1_weight_addr_i         (int_l2_weight_addr),
-        .l1_weight_rdata_o        (int_l2_weight_rdata),
-
-        .l1_bias_re_i             (int_l2_bias_re),
-        .l1_bias_addr_i           (int_l2_bias_addr),
-        .l1_bias_rdata_o          (int_l2_bias_rdata)
+    l2memory_ifmap_buffer u_l2_ifmap (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .ifmap_sel_i(csu_ifmap_sel_i),
+        .ifmap_col_mask_i(csu_ifmap_col_mask_i),
+        .agu_ifmap_rd_en_i(csu_l2_ifmap_rd_en_i),
+        .agu_ifmap_addr_i(csu_l2_ifmap_rd_addr_i),
+        .l2_ifmap_valid_o(l2_ifmap_valid_w),
+        .l2_ifmap_we_o(l2_ifmap_we_w),
+        .l2_ifmap_data_o(l2_ifmap_data_w),
+        .dma_en_i(dma_ifmap_en_i),
+        .dma_addr_i(dma_ifmap_addr_i),
+        .dma_wdata_i(dma_ifmap_wdata_i)
     );
 
-    // =========================================================================
-    // L1 Memory Subsystem Instantiation
-    // =========================================================================
-    l1_memory_top #(
-        .L2_ADDR_W(L2_ADDR_W)
-    ) u_l1_memory_top (
-        .clk_i                    (clk_i),
-        .rst_async_n_i            (rst_async_n_i),
+    // A2. L2 Weight Buffer (16 Banks)
+    logic l2_wgt_valid_w;
+    logic [L2_WEIGHT_BANK-1:0] l2_wgt_we_w;
+    logic signed [BYTE_W-1:0] l2_wgt_data_w [L2_WEIGHT_BANK];
 
-        .fc_mode_i                (fc_mode_i),
-        .broadcast_feature_i      (broadcast_feature_i),
-        .kernel_k_i               (kernel_k_i),
-        .c_in_i                   (c_in_i),
-        .img_w_i                  (img_w_i),
-        .out_dim_i                (out_dim_i),
-        .start_compute_pulse_i    (start_compute_pulse_i),
-        .mac_done_pulse_o         (mac_done_pulse_o),
+    l2memory_weight_buffer u_l2_weight (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .pingpong_sel_i(csu_wgt_sel_i),
+        .row_mask_i(csu_wgt_row_mask_i),
+        .dma_wgt_valid_i(dma_wgt_en_i),
+        .dma_wgt_addr_i(dma_wgt_addr_i),
+        .dma_wgt_data_i(dma_wgt_wdata_i),
+        .agu_wgt_rd_en_i(csu_l2_wgt_rd_en_i),
+        .agu_wgt_addr_i(csu_l2_wgt_rd_addr_i),
+        .l2_weight_valid_o(l2_wgt_valid_w),
+        .l2_weight_we_o(l2_wgt_we_w),
+        .l2_weight_data_o(l2_wgt_data_w)
+    );
 
-        .l2_ifmap_re_o            (int_l2_ifmap_re),
-        .l2_ifmap_addr_o          (int_l2_ifmap_addr),
-        .l2_ifmap_rdata_i         (int_l2_ifmap_rdata),
+    // A3. L2 Bias Buffer (16 Banks)
+    logic signed [WORD_W-1:0] l2_bias_data_vec_w [L2_BIAS_BANK];
 
-        .l2_weight_re_o           (int_l2_weight_re),
-        .l2_weight_addr_o         (int_l2_weight_addr),
-        .l2_weight_rdata_i        (int_l2_weight_rdata),
+    // memory_top.sv 内部
+    l2memory_bias_buffer u_l2_bias (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .bias_bank_sel_i(csu_bias_sel_i),
+        .l2_bias_wr_en_i(dma_bias_en_i),
+        .l2_bias_wr_bank_i(dma_bias_bank_i),
+        .l2_bias_wr_addr_i(dma_bias_addr_i),
+        .l2_bias_wr_data_i(dma_bias_wdata_i),
+        .agu_bias_rd_en_i(csu_l2_bias_rd_en_i),
+        .agu_bias_rd_addr_i(csu_l2_bias_rd_addr_i),
+        .l2_bias_data_vec_o(l2_bias_data_vec_w)
+    );
 
-        .l2_bias_re_o             (int_l2_bias_re),
-        .l2_bias_addr_o           (int_l2_bias_addr),
-        .l2_bias_rdata_i          (int_l2_bias_rdata),
+    // A4. L2 OFMapScratchpad (16x16)
+    l2memory_ofmap_buffer u_l2_ofmap (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .ofmap_pp_sel_i(csu_ofmap_pp_sel_i),
+        .wb_col_mask_i(csu_wb_col_mask_i),
+        .agu_wb_wr_en_i(csu_ofmap_wr_en_i),
+        .agu_wb_addr_i(csu_ofmap_wr_addr_i),
+        .agu_wb_data_i(csu_ofmap_wr_data_i),
+        .pool_dma_rd_en_i(csu_ofmap_rd_en_i),
+        .pool_dma_rd_addr_i(csu_ofmap_rd_addr_i),
+        .pool_dma_rd_data_o(ofmap_rd_data_o)
+    );
 
-        .ifmap_valid_o            (ifmap_valid_o),
-        .ifmap_data_o             (ifmap_data_o),
-        .weight_valid_o           (weight_valid_o),
-        .weight_data_o            (weight_data_o),
-        .bias_valid_o             (bias_valid_o),
-        .bias_data_o              (bias_data_o),
+    // ====================================================================
+    // B. L1 存储层实例化 (Pulsed Skew/FIFO)
+    // ====================================================================
 
-        .l1_array_drain_en_o      (l1_array_drain_en_o)
+    // B1. L1 IFMap Buffer (Skew Engine + 2D Shift Register)
+    l1memory_ifmap_buffer #(
+        .SR_CHAIN_WIDTH(BANK_NUM_W) // 16
+    ) u_l1_ifmap (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .fc_mode_i(fc_mode_i),
+        .skew_en_i(1'b1), // 默认开启脉动对齐
+        .kernel_w_i(kernel_w_i),
+        .kernel_h_i(kernel_h_i),
+        .l1_ifmap_mask_i(csu_ifmap_col_mask_i[BANK_NUM_W-1:0]), // 截取前 16 位给阵列
+        .conv_row_has_fed_o(conv_row_has_fed_o),
+        .conv_win_has_fed_o(conv_win_has_fed_o),
+        .pop_i(csu_l1_ifmap_pop_i),
+        .reload_i(csu_l1_ifmap_reload_i),
+        .is_multi_input_channels_i(csu_is_multi_ic_i),
+        .l2_ifmap_valid_i(l2_ifmap_valid_w),
+        .l2_ifmap_we_i(l2_ifmap_we_w),
+        .l2_ifmap_data_i(l2_ifmap_data_w),
+        .l1_ifmap_full_o(l1_ifmap_full_o),
+        .l1_ifmap_empty_o(l1_ifmap_empty_o),
+        .ifmap_valid_o(ifmap_valid_o),
+        .ifmap_data_o(ifmap_data_o)
+    );
+
+    // B2. L1 Weight Buffer (Skew Engine)
+    l1memory_weight_buffer u_l1_weight (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .fc_mode_i(fc_mode_i),
+        .skew_en_i(1'b1),
+        .reload_i(csu_l1_wgt_reload_i),
+        .pop_i(csu_l1_wgt_pop_i),
+        .l1_weight_mask_i(csu_wgt_row_mask_i),
+        .l2_weight_valid_i(l2_wgt_valid_w),
+        .l2_weight_we_i(l2_wgt_we_w),
+        .l2_weight_data_i(l2_wgt_data_w),
+        .l1_weight_almost_full_o(l1_weight_almost_full_o),
+        .l1_weight_empty_o(l1_weight_empty_o),
+        .weight_valid_o(weight_valid_o),
+        .weight_data_o(weight_data_o)
+    );
+
+    // B3. L1 Bias Buffer (Vector FIFO)
+    l1memory_bias_buffer u_l1_bias (
+        .clk_i(clk_i),
+        .rst_async_n_i(rst_async_n_i),
+        .l2_bias_valid_i(csu_l2_bias_rd_en_i),
+        .l2_bias_we_i(csu_ifmap_col_mask_i[L1_BIAS_WIDTH-1:0]), // 借用 col_mask 作为写入掩码
+        .l2_bias_data_i(l2_bias_data_vec_w),
+        .l1_bias_full_o(l1_bias_full_o),
+        .l1_bias_empty_o(l1_bias_empty_o),
+        .preload_pulse_i(csu_l1_bias_pop_i),
+        .preload_mask_i(csu_ifmap_col_mask_i[L1_BIAS_WIDTH-1:0]),
+        .l1_bias_data_o(bias_data_o)
     );
 
 endmodule : memory_top

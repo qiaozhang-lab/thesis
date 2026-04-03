@@ -4,7 +4,7 @@
  * @Description: CSU for synchronizing L1 Memory and Compute Unit
  *               - Fixed SystemVerilog static inline initialization trap causing deadlocks.
  *               - Hardened arithmetic bit-widths to prevent silent truncation.
- * @FilePath: /thesis/hardware/rtl/csu/csu_l1_sync_ctrl.sv
+ * @FilePath: /thesis/hardware/rtl/csu/ctrl/csu_l1_sync_ctrl.sv
  */
 
 `timescale 1ns/1ps
@@ -22,7 +22,9 @@ module csu_l1_sync_ctrl (
     input   logic                       is_multi_input_channels_i,
     input   logic [BYTE_W-1:0]          conv_multi_win_num_i,
     input   logic                       is_last_layer_compute_i,
-    input   logic                       l1_switch_done_i,
+    input   logic                       agu_switch_ready_i,
+    output  logic                       ctrl_switch_pulse_o,
+    output  logic                       reg_switch_en_o,
 
     input   logic                       l1_bias_empty_i,
     input   logic                       l1_bias_full_i,
@@ -43,7 +45,6 @@ module csu_l1_sync_ctrl (
     output  logic                       compute_win_done_o,
     output  logic                       compute_wb_start_o,
     input   logic                       compute_wb_done_i,
-    output  logic                       compute_done_o,
     output  logic                       busy_o
 );
     localparam logic [7:0] COMPUTE_DRAIN_NUM = 8'(BANK_NUM_H);
@@ -99,13 +100,15 @@ module csu_l1_sync_ctrl (
                                       if(fc_cycles_done) state_next = DRAIN;
                                   end else begin
                                       if(compute_win_done_o) begin
-                                          if(is_multi_input_channels_i) state_next = SWITCH;
-                                          else state_next = DRAIN;
+                                        if(is_multi_input_channels_i && (conv_multi_win_cnt < conv_multi_win_num_i - 1'b1))
+                                            state_next = SWITCH;
+                                        else
+                                            state_next = DRAIN;
                                       end
                                   end
                               end
             SWITCH          : begin
-                                    if(l1_switch_done_i)    begin// Note: Must has at least conv_multi_win_num_i times l1_switch_done_i
+                                    if(agu_switch_ready_i)    begin// Note: Must has at least conv_multi_win_num_i times l1_switch_done_i
                                         if(conv_multi_win_done)
                                             state_next  =  DRAIN;
                                         else
@@ -116,8 +119,11 @@ module csu_l1_sync_ctrl (
             WB              : if(compute_wb_done_i) begin
                                     if(is_last_layer_compute_i) state_next = IDLE;
                                     else
-                                        if(!fc_mode_i)  state_next = WAIT_DATA;
-                                        else            state_next = RELOAD;
+                                        // 【修复更改】：只有单通道非全连接时才回溯保留 FIFO 指针；3D 卷积强制 RELOAD 重置。
+                                        if(!fc_mode_i && !is_multi_input_channels_i)
+                                            state_next = WAIT_DATA;
+                                        else
+                                            state_next = RELOAD;
                               end
             default         : state_next = IDLE;
         endcase
@@ -131,19 +137,22 @@ module csu_l1_sync_ctrl (
         l1_ifmap_pop_o      = 1'b0;
         l1_weight_reload_o  = 1'b0;
         l1_ifmap_reload_o   = 1'b0;
-        compute_done_o      = 1'b0;
         conv_multi_win_done = 1'b0;
         compute_wb_start_o  = 1'b0;
         compute_win_done_o  = 1'b0;
         compute_drain_o     = 1'b0;
         fc_cycles_done      = 1'b0;
         compute_drain_done  = 1'b0;
+        ctrl_switch_pulse_o = 1'b0;
+        reg_switch_en_o     = 1'b0;
 
         case (state_curr)
-            RELOAD: begin
-                l1_weight_reload_o = 1'b1;
-                l1_ifmap_reload_o  = 1'b1;
-            end
+            IDLE        :   reg_switch_en_o = 1'b1;
+            RELOAD      :   begin
+                                l1_weight_reload_o = 1'b1;
+                                l1_ifmap_reload_o  = 1'b1;
+                            end
+            WAIT_DATA   :   reg_switch_en_o = 1'b1;
             PRELOAD_PULSE: begin
                 compute_preload_o = (preload_wait_cnt == 8'd0) ? 1'b1 : 1'b0;
                 l1_bias_pop_o     = (preload_wait_cnt == 8'd0) ? 1'b1 : 1'b0;
@@ -173,16 +182,20 @@ module csu_l1_sync_ctrl (
                 end
             end
             SWITCH: begin
-                l1_weight_reload_o = 1'b1;
-                l1_ifmap_reload_o  = 1'b1;
+                ctrl_switch_pulse_o = 1'b1;
+                l1_weight_reload_o  = 1'b1;
+                l1_ifmap_reload_o   = 1'b1;
                 if(!fc_mode_i && conv_multi_win_cnt == (8'(conv_multi_win_num_i) - 8'd1))
                     conv_multi_win_done = 1'b1;
             end
             DRAIN: begin
                 compute_drain_o = 1'b1;
-                if(compute_drain_cnt == (COMPUTE_DRAIN_NUM - 8'd1)) compute_drain_done = 1'b1;
+                if(compute_drain_cnt == (COMPUTE_DRAIN_NUM - 8'd1)) begin
+                    compute_drain_done = 1'b1;
+                    compute_wb_start_o = 1'b1; // 在 DRAIN 的最后一拍产生单拍脉冲
+                end
             end
-            WB: compute_wb_start_o = 1'b1;
+            WB: ;
             default: ;
         endcase
     end
@@ -254,7 +267,7 @@ module csu_l1_sync_ctrl (
                     end
                 end
                 SWITCH: begin
-                        if(l1_switch_done_i)
+                        if(agu_switch_ready_i)
                             conv_multi_win_cnt <= conv_multi_win_cnt + 1'b1 ;
                         end
                 DRAIN: begin

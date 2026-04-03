@@ -1,7 +1,7 @@
 # ===============================================
 # Makefile for VCS + Verdi Simulation Environment
 # ===============================================
-export project_name = csu_l1_sync_ctrl
+export project_name = core_top
 
 CXX = g++-4.8
 CC = gcc-4.8

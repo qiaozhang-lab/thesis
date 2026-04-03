@@ -20,6 +20,7 @@ module compute_top #(
     input  logic                                rst_async_n_i                   ,
 
     input  logic                                fc_mode_i                       ,
+    // used in fc mode, connects to l1_ifmap_data[0]
     input  logic signed [INT_W-1:0]             broadcast_feature_i             ,
     input  logic                                has_relu_i                      ,
     input  logic                                has_scale_i                     ,
