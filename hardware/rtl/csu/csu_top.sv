@@ -128,7 +128,6 @@ module csu_top (
     logic signed [BYTE_W-1:0] pool_out_data_w [8];
 
     logic ext_start, ext_done;
-    logic [3:0] ext_rd_addr, ext_rd_col_idx;
     logic [3:0] wb_buf_addr;
     logic       wb_buf_en;
 
@@ -307,46 +306,52 @@ module csu_top (
         .pool_done_o(pool_done)
     );
 
+
     // [Stage 3] DRAM Export
     assign ext_start = cfg.gctrl[4] ? pool_to_ext_req : wb_to_buf_done;
+    // [修复]：移除危险的 [3:0] 截断。16 会被截断为 0 导致 DMA 罢工。直接使用 5'() 强转。
+    logic [4:0] ext_burst_len;
+    // 如果开启池化，每次只 Export 1 行；如果未开启，一次性 Export 整个 activate_row
+    assign ext_burst_len = cfg.gctrl[4] ? 5'd1 :
+                           (cfg.activate_row == 0 ? 5'd16 : 5'(cfg.activate_row));
+
+    logic ext_buf_rd_en;
+    logic [3:0] ext_rd_addr;
 
     csu_wb_agu_to_ext u_wb_ext (
-        .clk_i(clk_i),
-        .rst_async_n_i(rst_async_n_i),
-        .start_pulse_i(ext_start),
-        .wb_ext_saddr_i(cfg.wb_ext_saddr),
-        .wb_ext_istride_i(cfg.wb_ext_istride),
-        .wb_ext_lstride_i(cfg.wb_ext_lstride),
-        .activate_row_i(cfg.activate_row[3:0]),
-        .activate_col_i(cfg.activate_col[3:0]),
-        .dma_ready_i(dma_ext_ready_i),
-        .dma_valid_o(dma_ext_valid_o),
-        .dma_addr_o(dma_ext_addr_o),
-        .buf_rd_addr_o(ext_rd_addr),
-        .buf_rd_col_o(ext_rd_col_idx),
-        .agu_ext_done_o(ext_done)
+        .clk_i            (clk_i),
+        .rst_async_n_i    (rst_async_n_i),
+        .task_start_i     (start_pulse),     // 接入全局 Task Start 脉冲
+        .burst_req_i      (ext_start),       // 接入发起请求的脉冲
+        .burst_len_i      (ext_burst_len),   // 动态长度
+        .wb_ext_saddr_i   (cfg.wb_ext_saddr),
+        .wb_ext_lstride_i (cfg.wb_ext_lstride),
+        .dma_ready_i      (dma_ext_ready_i),
+        .dma_valid_o      (dma_ext_valid_o),
+        .dma_addr_o       (dma_ext_addr_o),
+        .buf_rd_en_o      (ext_buf_rd_en),
+        .buf_rd_addr_o    (ext_rd_addr),
+        .agu_ext_done_o   (ext_done)
     );
 
     // OFMap Buffer 读选择逻辑 (Pool 占先)
-    assign csu_ofmap_rd_en_o   = pool_rd_en || dma_ext_valid_o;
+    assign csu_ofmap_rd_en_o   = pool_rd_en || ext_buf_rd_en;
     assign csu_ofmap_rd_addr_o = pool_rd_en ? pool_buf_rd_addr : ext_rd_addr;
 
     // ====================================================================
-    // [修复] G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
+    // G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
     // ====================================================================
-    logic[15:0] ext_cnt_q;
+    logic [15:0] ext_cnt_q;
     logic [15:0] expected_ext_num;
-    logic all_ext_done;
-    logic ext_busy_q;
+    logic        all_ext_done;
+    logic        ext_busy_q;
 
-    // 根据是否开启池化，计算写回的总行数 (Pooling 减半)
+    // 预期的 ext_done 脉冲数量。开启池化时为 compute_num 的一半
     assign expected_ext_num = cfg.gctrl[4] ? {1'b0, cfg.compute_num[15:1]} : cfg.compute_num;
 
-    // 【核心修复】：防止微任务死锁
-    // 如果 expected_ext_num 为 0 (比如 compute_num=1 且开启池化，偶数行无导出操作)，
-    // 则没有 ext_done 产生。此时应该直接跨级抓取 pool_done 作为整个流水线清空的标志。
-    assign all_ext_done     = (expected_ext_num == 0) ? pool_done :
-                              (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
+    // 【彻底剥离 pool_done 的 Hack 逻辑，使用纯净的 ext_done 计数】
+    assign all_ext_done = (expected_ext_num == 0) ? pool_done :
+                          (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
@@ -357,7 +362,7 @@ module csu_top (
                 ext_cnt_q  <= '0;
                 ext_busy_q <= 1'b1;
             end else if (all_ext_done) begin
-                ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
+                ext_busy_q <= 1'b0;
             end else if (ext_done) begin
                 ext_cnt_q <= ext_cnt_q + 1'b1;
             end

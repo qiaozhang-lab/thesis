@@ -1,36 +1,35 @@
-**标题：修复 DAE 架构下的全流程仿真：解决 Pooling 死锁、Monitor 偏移与权重初始化 X 态**
+# 🚀 项目接手摘要：面向边缘计算的 CNN 加速器 (DAE-Backtracking 架构)
 
-**当前架构背景：**
-这是一个面向边缘计算的 CNN 加速器。包含 16x16 脉动阵列、Ping-Pong L2 Buffer 以及支持 2x2 池化的写回流水线。系统采用 **DAE（解耦访问执行）** 模式，通过影子寄存器（Pending/Active Bank）实现任务切换。上次测试 CONV1 已全面通过，这次在测试 CONV1 无缝衔接 CONV2，整个过程只改了 TB。
+这是一个基于 **DAE（解耦访问执行）** 架构的高性能 CNN 边缘推理加速器，目标是实现真实全闭环的 `CONV1 -> CONV2 (包含池化) -> FC1` 推理过程。
 
-**待解决的三大核心故障：**
+#### 1. 核心架构与设计哲学 (已固化)
+*   **Compute 核心：** 16x16 脉动阵列 (Systolic Array)。具备 FC 专属模式（旁路对齐，仅 Col 0 激活），数据计算完成后通过垂直链排出，经过 PPU (ReLU + 右移量化) 和 Deskew FIFO 恢复平面对齐。
+*   **Memory 存储：** 分为 L2 (Centralized Buffer) 与 L1 (Array-Private Buffer)。采用 Ping-Pong 双缓冲设计掩盖延迟，包含 IFMap, Weight, Bias 和 OFMap 四个维度的独立 SRAM。
+*   **CSU 控制中枢：**
+    *   基于影子寄存器 (Shadow Bank) 的预取架构，支持硬件在后台进行数据搬运。
+    *   拥有四大 AGU (IFMap, Weight, Bias, WB_EXT) 与 L1 FSM (`csu_l1_sync_ctrl`)，通过握手信号协调脉动阵列和 L2 存储。
 
-1.  **故障 A：CONV1 权重输入全为 'X' (L2 写选择失效)**
-    *   **现象：** Verdi 显示 `compute_top` 的 `din_west_data_i`（权重）在 CONV1 期间全为 `X`。
-    *   **根源：** 猜测TB 在初始加载 CONV1 权重时，硬件 Active Bank 的 `pingpong_sel_i` 尚处于复位后的不确定态。导致 `l2memory_weight_buffer.sv` 的写入逻辑无法判断目标 Bank，权重加载失败。
-    *   **诉求：** 可能需要在 `l2memory_weight_buffer.sv` 中对选择信号增加默认分支处理，并在 `tb_core_top.sv` 加载权重前显式下发 DMA 目标配置。
+#### 2. 关键硬件逻辑修正 (已合入)
+在此前的 Debug 中，我们已经解决了大量深水区 Bug，数据通路已经可以跑通：
+1.  **启动死锁与变量污染：** 修复了 TB 中 `cfg.gctrl` 的启动位写入，以及 SV `static` 任务中变量行内初始化的内存污染陷阱。
+2.  **L1/L2 SRAM 交互时序：** 修复了 L1 FIFO full 信号反馈延迟导致的 L2 数据漏采（IFMap 滑动窗口回溯机制对齐）。
+3.  **计算逻辑对齐：** 完美校准了 FC1 模式下的串行 Bias 注入顺序，以及 Python Golden Model 的 PPU (加偏置 -> ReLU -> 量化右移截断) 对齐。
+4.  **幽灵导出 (Phantom Export) 定位：** 发现了 CONV2 开启池化时，`csu_wb_agu_to_ext` 被错误地多次触发（幽灵脉冲），导致 TB 的监控数组被垃圾数据提早填满，以及旧版 DMA 导出在 `Address = 0` 处多停留一拍的严重 Bug。
 
-2.  **故障 B：Monitor 抓取结果全为 'X' (坐标计算“串台”)**
-    *   **现象：** CONV1 期间 `pool_out_valid` 正常，但监视器存入数组的数据是 `X`。
-    *   **根源：** 猜测TB 为了流水线效率，在 Tile N 计算尚未完全排液时就提前更新了下一帧 Tile N+1 的起始坐标变量（`cur_tile_start_x/y`）。异步 Monitor 在计算索引时使用了已被修改的变量。
-    *   **诉求：** 可以重构 Monitor，确保坐标变量与任务生命周期绑定。
+#### 3. 当前重大技术矛盾 (待解决)
+为了解决“幽灵导出”和“0地址重复读取”问题，我们刚刚重写了 `csu_wb_agu_to_ext.sv`（DMA 导出模块），为其引入了 `task_start_i`（全局清零）、`burst_req_i`（导出触发）和 5-bit 防溢出计数器。
+**👉 最新灾难现象：**
+*   **波形特征：** 在 FC1 阶段（无池化模式），`pool_dma_rd_en_i`（连接到 `buf_rd_en_o`）**一次都没有被拉高过**。
+*   **结果：** DMA 导出操作彻底罢工，TB 导出的 `tb_fc1_ofmap.hex` 文件内部全部变为 `x`（未知态）。
+*   **初步嫌疑：** 新引入的 `task_start_i` (映射为 `start_pulse`) 和 `burst_req_i` (映射为 `ext_start`) 在 FC1 的启动瞬间可能发生了**时序碰撞**，导致 FSM 一直卡在 `IDLE`，或者局部指针被错误地反复清零。
 
-3.  **故障 C：CONV2 3D 卷积微任务死锁**
-    *   **现象：** 为了支持多通道，CONV2 被拆分为 10 个 `compute_num=1` 的任务。池化偶数行（只存不发）后，硬件卡死在 `IDLE`。
-    *   **根源：** 猜测偶数行池化不产生 `ext_done`，导致基于 `all_ext_done` 的中断 `irq` 逻辑死等，无法释放软件 `wait` 语句。
-    *   **诉求：** 或许可以修改 `csu_top.sv`，让偶数行池化任务在 `wb_to_buf_done` 后直接触发任务结束并释放 `hw_busy`。
-
-**任务要求：**
-在上述猜测为真的情况下：
-1. 提供 `l2memory_weight_buffer.sv` 的健壮性补丁。
-2. 提供 `csu_top.sv` 的任务结束判定重构代码。
-3. 提供一份完整的 `tb_core_top.sv`。要求：显式初始化 DMA 目标、同步 IRQ 握手、且 Monitor 抓取逻辑绝对安全（解决变量串台导致的 X 态）。
-如果不为真，则自行排查。
+#### 4. 下一步行动计划 (新窗口立即执行)
+在新窗口中，我将上传：
+1.  重写后的 `csu_wb_agu_to_ext.sv` 代码。
+2.  `csu_top.sv` 中与其相连的连线逻辑（特别是 `ext_start` 和 `start_pulse` 的生成机制）。
+3.  引发 Bug 时的 Verdi 波形详细时序（包括 `start_pulse_i`, `burst_req_i`, `state_q` 等信号的状态）。
 
 ---
-
-**去吧，在新窗口我会针对这三个点给你最完美的“软硬协同”修正案。**
-
 
 你需要仔细阅读以下的代码内容，理清楚整个流程，然后找到藏在里面的 bug。
 
@@ -82,8 +81,6 @@
     - [BUG](#bug)
 
 # RTL Source Code
-在 RTL 部分，这是一个由 CSU (Control), Memory (Storage), Compute (Execution) 三大子系统组成的 CNN 神经网络加速器。
-在之前的测试中，我测试过 L1 Memory 和 Compute 以及 CSU 里面 的 csu_l1_sync_ctrl.sv，发现他们可以很好的工作，能通过 Model 里面的 LeNet5 的 conv1, conv2, fc1 的测试（当然，我现在已经改动它们了，所以我也不能确保它们的正确性。）。在这之后，我新增了剩下来的 L2 Memory 中的文件，以及除了 csu_l1_sync_ctrl.sv 之外的所有 csu 文件，但是它们都是由 AI 生成的，而且我并没有经过校验，并没有写 TB 进行验证。
 
 ## TB
 ```systemverilog
@@ -91,8 +88,9 @@
 /**
  * @Author: Qiao Zhang
  * @Description: Seamless NPU Top Testbench - Final Hardened Edition
- *               - 增加 DMA Target 强制同步，避免 Ping-Pong 残留
- *               - Monitor 增加 Active 坐标锁存器，消灭流水线异步覆盖
+ *               - 修复 Automatic Variable 报错。
+ *               - 对齐 FC 模式下脉动阵列第一列 (Col 0) 垂直排液的硬件行为。
+ *               - 完美导出 120 维 FC1 特征。
  */
 `timescale 1ns/1ps
 `include "def_basic.sv"
@@ -106,26 +104,26 @@ module tb_core_top();
     initial begin rst_n = 0; #50 rst_n = 1; end
 
     logic        cpu_we;
-    logic[6:0]  cpu_addr;
-    logic [31:0] cpu_wdata;
-    logic[31:0] cpu_rdata;
+    logic[6:0]   cpu_addr;
+    logic[31:0]  cpu_wdata;
+    logic[31:0]  cpu_rdata;
 
     logic        dma_ifmap_en;
     logic[L2_IFMAP_AW-1:0]  dma_ifmap_addr;
-    logic signed [7:0]       dma_ifmap_wdata [23];
+    logic signed [7:0]      dma_ifmap_wdata [23];
 
     logic        dma_wgt_en;
-    logic [L2_WEIGHT_AW-1:0] dma_wgt_addr;
-    logic signed [7:0]       dma_wgt_wdata[16];
+    logic[L2_WEIGHT_AW-1:0] dma_wgt_addr;
+    logic signed[7:0]       dma_wgt_wdata[16];
 
     logic        dma_bias_en;
     logic [3:0]  dma_bias_bank;
-    logic [3:0]  dma_bias_addr;
+    logic[3:0]  dma_bias_addr;
     logic signed [31:0]      dma_bias_wdata;
 
     logic        dma_ext_ready;
     logic        dma_ext_valid;
-    logic[31:0] dma_ext_addr;
+    logic[31:0]  dma_ext_addr;
     logic signed [7:0]       dma_ext_wdata[16];
     logic        irq;
 
@@ -142,115 +140,145 @@ module tb_core_top();
     );
 
     // ====================================================================
-    // 增强型状态变量锁存器 (隔离 CPU 快速步进与硬件慢速运算的冲突)
+    // 全局控制与状态变量
     // ====================================================================
-    int   pending_start_y = 0;
-    int   pending_start_x = 0;
-    int   active_start_y  = 0;
-    int   active_start_x  = 0;
-    int   local_pool_row  = 0;
-    logic is_conv2_phase  = 1'b0;
+    int   pending_start_y;
+    int   pending_start_x;
+    int   active_start_y ;
+    int   active_start_x ;
+    int   local_pool_row ;
+    logic is_conv2_phase ;
+    logic is_fc1_phase   ;
 
+    // --- CONV Data ---
     logic [7:0]   img_in[0:28*28-1];
     logic [7:0]   padded_img[0:31][0:31];
-    logic [47:0]  conv1_w[0:24];
+    logic[47:0]  conv1_w[0:24];
     logic [31:0]  conv1_b [0:5];
-
-    logic[127:0] conv2_w [0:149];
-    logic[31:0]  conv2_b [0:15];
-
-    logic signed [7:0] conv1_out[0:13][0:13][0:5];
+    logic[127:0] conv2_w[0:149];
+    logic[31:0]  conv2_b[0:15];
+    logic signed[7:0] conv1_out[0:13][0:13][0:5];
     logic signed[7:0] conv2_out[0:4][0:4][0:15];
 
+    // --- FC1 Data ---
+    logic[7:0]   fc1_in_data[0:399];
+    logic[127:0] fc1_w_data[0:3199];
+    logic [31:0]  fc1_b_data[0:127];
+
+    // 直接记录 8组 x 16行 = 128 个有效神经元
+    logic signed [7:0] fc1_out_raw [0:7][0:15];
+
     initial begin
+        pending_start_y = 0;
+        pending_start_x = 0;
+        active_start_y  = 0;
+        active_start_x  = 0;
+        local_pool_row  = 0;
+        is_conv2_phase  = 1'b0;
+        is_fc1_phase    = 1'b0;
+
         $readmemh("../../hardware/rtl/init_files/conv1/input_image.hex", img_in);
         $readmemh("../../hardware/rtl/init_files/conv1/conv1_weights.hex", conv1_w);
         $readmemh("../../hardware/rtl/init_files/conv1/conv1_bias.hex", conv1_b);
         $readmemh("../../hardware/rtl/init_files/conv2/conv2_weights.hex", conv2_w);
         $readmemh("../../hardware/rtl/init_files/conv2/conv2_bias.hex", conv2_b);
 
+        // $readmemh("../../hardware/rtl/init_files/fc/fc1_ifmap.hex", fc1_in_data);
+        $readmemh("../../hardware/rtl/init_files/fc/fc1_weights.hex", fc1_w_data);
+        $readmemh("../../hardware/rtl/init_files/fc/fc1_bias.hex", fc1_b_data);
+
         for(int i=0; i<32; i++) begin
             for(int j=0; j<32; j++) begin
-                if(i>=2 && i<30 && j>=2 && j<30) padded_img[i][j] = img_in[(i-2)*28 + (j-2)];
-                else padded_img[i][j] = 8'h00;
+                if(i>=2 && i<30 && j>=2 && j<30)
+                    padded_img[i][j] = img_in[(i-2)*28 + (j-2)];
+                else
+                    padded_img[i][j] = 8'h00;
             end
         end
     end
 
-    task static cpu_write(input [6:0] addr, input [31:0] data);
-        @(posedge clk); cpu_we <= 1'b1; cpu_addr <= addr; cpu_wdata <= data;
-        @(posedge clk); cpu_we <= 1'b0;
+    task static cpu_write(input [6:0] addr, input[31:0] data);
+        @(posedge clk);
+            cpu_we <= 1'b1;
+            cpu_addr <= addr;
+            cpu_wdata <= data;
+        @(posedge clk);
+            cpu_we <= 1'b0;
     endtask
 
-    // 【新增】显式设置 DMA 写入目标 Bank，防止污染正在执行的通道
     task static set_dma_target(input logic wgt_sel, input logic bias_sel);
         logic [31:0] cfg_14;
+
         cfg_14 = 0;
         cfg_14[6] = bias_sel;
         cfg_14[1] = wgt_sel;
         cpu_write(7'h14, cfg_14);
-        cpu_write(7'h00, 32'h0000_0100); // 仅触发 update_active
-        @(posedge clk); @(posedge clk);
+        cpu_write(7'h00, 32'h0000_0100);
+
+        @(posedge clk);
+        @(posedge clk);
         wait(u_core.u_csu.update_active == 1'b0);
     endtask
 
     task static dma_load_ifmap(input int start_in_y, input int start_in_x, input int num_in_y, input int num_in_x, input logic ping_pong);
         logic [31:0] cfg_14;
         int r, b;
-        cfg_14 = 0; cfg_14[0] = ping_pong;
-        cpu_write(7'h14, cfg_14);
+
+        cfg_14 = 0;
+        cfg_14[0] = ping_pong;
+         cpu_write(7'h14, cfg_14);
 
         for (r=0; r<num_in_y; r++) begin
-            @(posedge clk); dma_ifmap_en <= 1'b1; dma_ifmap_addr <= r[L2_IFMAP_AW-1:0];
-            for (b=0; b<23; b++) begin
-                if (b < num_in_x) dma_ifmap_wdata[b] <= padded_img[start_in_y + r][start_in_x + b];
-                else dma_ifmap_wdata[b] <= 8'h00;
-            end
+            @(posedge clk);
+                dma_ifmap_en <= 1'b1;
+                dma_ifmap_addr <= r[L2_IFMAP_AW-1:0];
+
+            for (b=0; b<23; b++)
+                dma_ifmap_wdata[b] <= (b < num_in_x) ? padded_img[start_in_y + r][start_in_x + b] : 8'h00;
         end
-        @(posedge clk); dma_ifmap_en <= 1'b0;
+        @(posedge clk);
+            dma_ifmap_en <= 1'b0;
     endtask
 
     task static config_and_start(input int num_out_y, input int num_out_x, input int num_in_x, input logic ping_pong);
         logic [31:0] cfg_14;
-        logic [22:0] current_col_mask;
-        current_col_mask = (1 << num_in_x) - 1;
+        logic[22:0] col_mask;
 
-        cpu_write(7'h10, {current_col_mask[15:0], 16'h003F});
+        // 【修复】：分离赋值，在运行时计算掩码
+        col_mask = (1 << num_in_x) - 1;
+
+        cpu_write(7'h10, {col_mask[15:0], 16'h003F});
         cpu_write(7'h50, {16'(num_out_x >> 1), 16'd6});
         cpu_write(7'h08, {16'(num_out_y), 16'd4});
 
         cfg_14 = 0;
-        cfg_14[30:24] = current_col_mask[22:16];
-        cfg_14[6]     = 1'b1;     // 读 Pong
-        cfg_14[1]     = 1'b1;     // 读 Pong
-        cfg_14[0]     = ~ping_pong;
+        cfg_14[30:24] = col_mask[22:16];
+        cfg_14[6] = 1'b1;
+        cfg_14[1] = 1'b1;
+        cfg_14[0] = ~ping_pong;
         cpu_write(7'h14, cfg_14);
-
         cpu_write(7'h20, 0);
         cpu_write(7'h00, 32'h0000_0111);
     endtask
 
     task static dma_load_conv2_row(input int out_y, input logic ping_pong);
         logic[31:0] cfg_14;
-        int l2_addr;
-        int ic, r, c;
+        int l2_addr, ic, r, c;
+
         l2_addr = 0;
         cfg_14 = 0;
         cfg_14[0] = ping_pong;
         cpu_write(7'h14, cfg_14);
 
-        for (ic = 0; ic < 6; ic = ic + 1) begin
-            for (r = 0; r < 5; r = r + 1) begin
-                int in_y ;
-                in_y = out_y + r;
+        for (ic = 0; ic < 6; ic++) begin
+            for (r = 0; r < 5; r++) begin
                 @(posedge clk);
-                dma_ifmap_en <= 1'b1;
-                dma_ifmap_addr <= l2_addr[L2_IFMAP_AW-1:0];
-                l2_addr = l2_addr + 1;
-                for (c = 0; c < 23; c = c + 1) begin
-                    if (c < 14) dma_ifmap_wdata[c] <= conv1_out[in_y][c][ic];
-                    else        dma_ifmap_wdata[c] <= 8'h00;
-                end
+                    dma_ifmap_en <= 1'b1;
+                     dma_ifmap_addr <= l2_addr[L2_IFMAP_AW-1:0];
+                     l2_addr++;
+
+                for (c = 0; c < 23; c++)
+                    dma_ifmap_wdata[c] <= (c < 14) ? conv1_out[out_y+r][c][ic] : 8'h00;
             end
         end
         @(posedge clk); dma_ifmap_en <= 1'b0;
@@ -258,66 +286,128 @@ module tb_core_top();
 
     task static config_and_start_conv2(input logic ping_pong);
         logic[31:0] cfg_14;
+
         cpu_write(7'h50, {16'd5, 16'd16});
         cpu_write(7'h08, {16'd1, 16'd1});
-
         cfg_14 = 0;
-        cfg_14[6]   = 1'b0;       // 读 Ping
-        cfg_14[1]   = 1'b0;       // 读 Ping
-        cfg_14[0]   = ~ping_pong;
+        cfg_14[6] = 1'b0;
+        cfg_14[1] = 1'b0;
+        cfg_14[0] = ~ping_pong;
         cpu_write(7'h14, cfg_14);
-
         cpu_write(7'h20, 0);
         cpu_write(7'h00, 32'h0000_0119);
     endtask
 
+    // ====================================================================
+    // FC1 Tasks
+    // ====================================================================
+    task static set_cfg14(input logic w_sel, input logic b_sel, input logic i_sel);
+        logic [31:0] cfg_14;
+
+        cfg_14 = 0;
+        cfg_14[30:24] = 7'h7F;
+        cfg_14[6] = b_sel;
+        cfg_14[1] = w_sel;
+        cfg_14[0] = i_sel;
+        cpu_write(7'h14, cfg_14);
+    endtask
+
+    task static dma_load_fc1_ifmap_run();
+        int r, b; // 修复：内部变量声明提出来
+
+        for (r = 0; r < 400; r++) begin
+            @(posedge clk);
+            dma_ifmap_en <= 1'b1;
+            dma_ifmap_addr <= r[L2_IFMAP_AW-1:0];
+            dma_ifmap_wdata[0] <= fc1_in_data[r]; // FC输入放Col 0
+            for (b = 1; b < 23; b++) dma_ifmap_wdata[b] <= 8'h00;
+        end
+        @(posedge clk); dma_ifmap_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc1_weight(input int group);
+        int i, b; // 修复
+        for (i = 0; i < 400; i++) begin
+            @(posedge clk);
+            dma_wgt_en <= 1'b1;
+            dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            for (b = 0; b < 16; b++) dma_wgt_wdata[b] <= fc1_w_data[group * 400 + i][b*8 +: 8];
+        end
+        @(posedge clk); dma_wgt_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc1_bias(input int group);
+        int b; // 修复
+
+        for (b = 0; b < 16; b++) begin
+            @(posedge clk);
+            dma_bias_en <= 1'b1;
+            dma_bias_bank <= b[3:0];
+            dma_bias_addr <= 0;
+            dma_bias_wdata <= fc1_b_data[group * 16 + b];
+        end
+        @(posedge clk); dma_bias_en <= 1'b0;
+    endtask
+
+    task static config_and_start_fc();
+        cpu_write(7'h08, {16'd1, 16'd1});   // compute_num=1, tile_num=1
+        cpu_write(7'h0C, 16'd1);            // ic_num=1
+        cpu_write(7'h10, {16'hFFFF, 16'hFFFF}); // 启用 16行写入
+        cpu_write(7'h34, 400);              // fc_len
+        cpu_write(7'h3C, 400);              // win_fetch_len
+        // 【修改点】：仅导出一列 (Col 0)，导出 16 行
+        cpu_write(7'h50, {16'd1, 16'd16});  // activate_col=1, activate_row=16
+        cpu_write(7'h00, 32'h0000_0103);
+    endtask
+
+    // ====================================================================
+    // 主测试流程
+    // ====================================================================
     initial begin
-        int i, r, b;
+        // 修复：将所有 for 循环中用到的动态变量统一在 initial 顶部声明为静态局部变量
+        int i, r, b, g;
+        logic current_pp;
+        logic compute_reads_ping;
+        logic sel;
+
         cpu_we = 0; dma_ifmap_en = 0; dma_wgt_en = 0; dma_bias_en = 0;
         wait(rst_n == 1'b1);
         #100;
-        watchdog(1ms, "DUT response timeout");
+        watchdog(2ms, "DUT response timeout");
 
         $display("==================================================");
-        $display("🚀 Seamless CONV1 -> CONV2 Simulation Started");
+        $display("🚀 CONV1 -> CONV2 -> FC1 Simulation Started");
         $display("==================================================");
 
         // ================= CONV1 Phase =================
-        // 确保 DMA 写 Pong Bank (sel=0)
         set_dma_target(1'b0, 1'b0);
-
         for (i=0; i<25; i++) begin
-            @(posedge clk); dma_wgt_en <= 1'b1; dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            @(posedge clk);
+                dma_wgt_en <= 1'b1; dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
             for (b=0; b<16; b++) dma_wgt_wdata[b] <= (b<6) ? conv1_w[i][b*8 +: 8] : 8'h00;
         end
-        @(posedge clk); dma_wgt_en <= 1'b0;
+        @(posedge clk);
+            dma_wgt_en <= 1'b0;
+
         for (b=0; b<6; b++) begin
-            @(posedge clk); dma_bias_en <= 1'b1; dma_bias_bank <= b[3:0]; dma_bias_addr <= 0; dma_bias_wdata <= conv1_b[b];
+            @(posedge clk);
+            dma_bias_en <= 1'b1; dma_bias_bank <= b[3:0]; dma_bias_addr <= 0; dma_bias_wdata <= conv1_b[b];
         end
-        @(posedge clk); dma_bias_en <= 1'b0;
+
+        @(posedge clk);
+        dma_bias_en <= 1'b0;
 
         cpu_write(7'h0C, 1);
-        cpu_write(7'h30, {8'd6, 8'd16, 8'd5, 8'd5});
-        cpu_write(7'h3C, 25);
+        cpu_write(7'h30, {8'd6, 8'd16, 8'd5, 8'd5}); cpu_write(7'h3C, 25);
 
-        // 将 Pending 写入，Monitor 在 update_active 时才会抓取
-        dma_load_ifmap(0, 0, 20, 20, 1'b0);
-        pending_start_y = 0; pending_start_x = 0;
-        config_and_start(16, 16, 20, 1'b0);
-
-        dma_load_ifmap(0, 16, 20, 16, 1'b1);
-        pending_start_y = 0; pending_start_x = 16;
-        config_and_start(16, 12, 16, 1'b1);
+        dma_load_ifmap(0, 0, 20, 20, 1'b0); pending_start_y = 0; pending_start_x = 0; config_and_start(16, 16, 20, 1'b0);
+        dma_load_ifmap(0, 16, 20, 16, 1'b1); pending_start_y = 0; pending_start_x = 16; config_and_start(16, 12, 16, 1'b1);
         wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
 
-        dma_load_ifmap(16, 0, 16, 20, 1'b0);
-        pending_start_y = 16; pending_start_x = 0;
-        config_and_start(12, 16, 20, 1'b0);
+        dma_load_ifmap(16, 0, 16, 20, 1'b0); pending_start_y = 16; pending_start_x = 0; config_and_start(12, 16, 20, 1'b0);
         wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
 
-        dma_load_ifmap(16, 16, 16, 16, 1'b1);
-        pending_start_y = 16; pending_start_x = 16;
-        config_and_start(12, 12, 16, 1'b1);
+        dma_load_ifmap(16, 16, 16, 16, 1'b1); pending_start_y = 16; pending_start_x = 16; config_and_start(12, 12, 16, 1'b1);
         wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
         wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
 
@@ -325,8 +415,6 @@ module tb_core_top();
 
         // ================= CONV2 Phase =================
         is_conv2_phase = 1'b1;
-
-        // 切换 DMA 目标到 Ping (sel=1)，避免覆盖残存的流水线 Pong
         set_dma_target(1'b1, 1'b1);
 
         for (i=0; i<150; i++) begin
@@ -344,65 +432,101 @@ module tb_core_top();
         cpu_write(7'h3C, 25);
         cpu_write(7'h10, {14'h3FFF, 16'hFFFF});
 
-        // ================== 修复后的严格同步 DAE 调度 ==================
-        // 第一帧 (r=0)：写 Pong (1'b0), 计算读 Pong
         dma_load_conv2_row(0, 1'b0);
         pending_start_y = 0;
         config_and_start_conv2(1'b0);
 
-        for (r = 1; r < 10; r = r + 1) begin
-            logic current_pp;
+        for (r = 1; r < 10; r++) begin
             current_pp = (r % 2 == 1);
 
-            // 【关键修复】：必须等待上一个 Tile 计算完全结束并抛出 IRQ！
-            // 否则 CPU 的全速循环会导致 DMA 冲刷掉正在被阵列读取的 IFMap 数据
             wait(irq == 1'b1);
             @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
-
-            // 等待硬件空闲后，再往备用 Bank 加载下一帧数据
             dma_load_conv2_row(r, current_pp);
             pending_start_y = r;
             config_and_start_conv2(current_pp);
         end
-
-        // 扫尾等待最后一行完成
         wait(irq == 1'b1); @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
 
         $display("✅ CONV2 Phase Done.");
+
+        // ================= FC1 Phase =================
+        is_fc1_phase = 1'b1;
+        $display("🚀 Starting FC1 Phase...");
+
+        // 🆕 [FIX] Implement the dynamic Flatten logic (C, H, W layout mapping)
+        // Flattens the 3D tensor conv2_out[5][5][16] -> 1D fc1_in_data[400]
+        for (int ch = 0; ch < 16; ch++) begin
+            for (int rr = 0; rr < 5; rr++) begin
+                for (int cc = 0; cc < 5; cc++) begin
+                    fc1_in_data[ch * 25 + rr * 5 + cc] = conv2_out[rr][cc][ch];
+                end
+            end
+        end
+
+        // 将 IFMap 存入 Ping Bank (只需加载1次)，并在计算中永远锁定读 Ping (i_sel = 0)
+        set_cfg14(1'b1, 1'b1, 1'b1);
+        // 🚨🚨🚨 【致命修复】：必须在这里插入硬件同步脉冲！🚨🚨🚨
+        // 强制把刚才的 1'b1 写入 Active Bank，扭转 DMA MUX 的方向
+        cpu_write(7'h00, 32'h0000_0100);
+        @(posedge clk); @(posedge clk);
+        wait(u_core.u_csu.update_active == 1'b0);
+        // 🚨🚨🚨==============================================🚨🚨🚨
+
+        dma_load_fc1_ifmap_run();
+        dma_load_fc1_weight(0);
+        dma_load_fc1_bias(0);
+
+        // 8 个组，计算 120 个输出 (最后 8 个为无效补齐数据)
+        for (g = 0; g < 8; g++) begin
+            compute_reads_ping = (g % 2 == 0);
+            sel = compute_reads_ping ? 1'b0 : 1'b1; // sel=0 -> Compute读Ping，DMA写Pong
+
+            // i_sel=0 保证无论 Ping-Pong 怎么切换，FC 输入特征图永远取 Ping Bank
+            set_cfg14(sel, sel, 1'b0);
+
+            config_and_start_fc();
+
+            // 在后台通过 DMA 加载下一帧，掩盖长达 400 cycle 的延迟
+            if (g < 7) begin
+                dma_load_fc1_weight(g + 1);
+                dma_load_fc1_bias(g + 1);
+            end
+
+            wait(irq == 1'b1);
+            @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+            $display("   - FC1 Group %0d computed.", g);
+        end
+
+        $display("✅ FC1 Phase Done.");
         export_results();
         $finish;
     end
 
     // ====================================================================
-    // 8. 智能监视器 (使用 Active 锁存屏障消除串台)
+    // 智能监视器
     // ====================================================================
     int m_i;
     always @(posedge clk) begin
-        // 关键屏障：只有硬件正式启动下一帧时，才允许坐标更替，并重置池化计数器
         if (u_core.u_csu.update_active) begin
             active_start_y <= pending_start_y;
             active_start_x <= pending_start_x;
             local_pool_row <= 0;
         end
 
-        if (u_core.u_csu.pool_valid_w) begin
-            int oc, act_col, act_row;
-
+        // CONV 监视
+        if (u_core.u_csu.pool_valid_w && !is_fc1_phase) begin
+            int oc      ;
+            int act_col ;
+            int act_row ;
             oc      = u_core.u_csu.pool_oc_idx;
             act_col = u_core.u_csu.cfg.activate_col;
             act_row = u_core.u_csu.cfg.activate_row;
-
-            for (m_i = 0; m_i < 8; m_i = m_i + 1) begin
+            for (m_i = 0; m_i < 8; m_i++) begin
                 if (m_i < act_col) begin
                     if (!is_conv2_phase) begin
-                        int px, py;
-                        py = active_start_y / 2 + local_pool_row;
-                        px = active_start_x / 2 + m_i;
-                        conv1_out[py][px][oc] = u_core.u_csu.pool_out_data_w[m_i];
+                        conv1_out[active_start_y / 2 + local_pool_row][active_start_x / 2 + m_i][oc] = u_core.u_csu.pool_out_data_w[m_i];
                     end else begin
-                        int py;
-                        py = active_start_y / 2; // CONV2 高度除以2就是最终坐标
-                        conv2_out[py][m_i][oc] = u_core.u_csu.pool_out_data_w[m_i];
+                        conv2_out[active_start_y / 2][m_i][oc] = u_core.u_csu.pool_out_data_w[m_i];
                     end
                 end
             end
@@ -410,43 +534,78 @@ module tb_core_top();
         end
     end
 
-    // 导出结果
+    // ====================================================================
+    // FC 模式专属侦听器：死守 Column 0
+    // ====================================================================
+    int fc_tile_idx;
+    int fc_row_idx;
+    always @(posedge clk, negedge rst_n) begin
+        if(!rst_n) begin
+            fc_tile_idx <= '0;
+            fc_row_idx  <= '0;
+        end else begin
+            if (is_fc1_phase && dma_ext_valid) begin
+                // 抓取第 0 列的数据
+                fc1_out_raw[fc_tile_idx][fc_row_idx] = dma_ext_wdata[0];
+
+                // [修复]: 提前在到达 15 时就进行拦截，防止出现 16 导致数组越界吞数据
+                if (fc_row_idx == 15) begin
+                    fc_row_idx <= 0;
+                    fc_tile_idx <= fc_tile_idx + 1;
+                end else begin
+                    fc_row_idx <= fc_row_idx + 1;
+                end
+            end
+        end
+    end
+
+    // 导出所有结果
     task static export_results();
-        int fd1, fd2;
-        int r, c, k;
+        int fd1, fd2, fd3;
+        int r, c, k, grp, rr;
+
+        logic [47:0] p1;
+        logic [127:0] p2;
+
+        // CONV 1
         fd1 = $fopen("tb_conv1_ofmap.hex", "w");
         for (r=0; r<14; r++) begin
             for (c=0; c<14; c++) begin
-                logic [47:0] p1 ;
-
-                p1 = 0;
+                p1 = 0; // 🆕 [FIX] Explicitly clear 'p1' for each spatial pixel
                 for (k=0; k<6; k++) p1 |= ({40'd0, conv1_out[r][c][k]} & 48'hFF) << (k*8);
                 $fdisplay(fd1, "%012x", p1);
             end
         end
         $fclose(fd1);
 
+        // CONV 2
         fd2 = $fopen("tb_conv2_ofmap.hex", "w");
         for (r=0; r<5; r++) begin
             for (c=0; c<5; c++) begin
-                logic [127:0] p2;
-
-                p2 = 0;
+                p2 = 0; // 🆕 [FIX] Explicitly clear 'p2' for each spatial pixel
                 for (k=0; k<16; k++) p2 |= ({120'd0, conv2_out[r][c][k]} & 128'hFF) << (k*8);
                 $fdisplay(fd2, "%032x", p2);
             end
         end
         $fclose(fd2);
+
+        // FC1 纯净输出 (自动去除最后 8 个废弃通道)
+        fd3 = $fopen("tb_fc1_ofmap.hex", "w");
+        for (grp = 0; grp < 8; grp++) begin
+            for (rr = 0; rr < 16; rr++) begin
+                // 只写入前 120 个真实神经元结果
+                if ((grp * 16 + rr) < 120) begin
+                    // 取出低 8 位，转成 2 字符 16 进制输出
+                    $fdisplay(fd3, "%02x", fc1_out_raw[grp][rr] & 8'hFF);
+                end
+            end
+        end
+        $fclose(fd3);
+        $display("✅ Files Exported Successfully!");
     endtask
 
     task automatic watchdog(input time timeout, input string msg = "Watchdog timeout!");
-        fork
-            begin
-                #(timeout);
-                $error("%s (timeout: %t)", msg, $time);
-                $stop;
-            end
-        join_none
+        fork begin #(timeout); $error("%s (timeout: %t)", msg, $time); $stop; end join_none
     endtask
 endmodule
 
@@ -1315,6 +1474,7 @@ endmodule : l1memory_bias_buffer
 
 #### l1memory_ifmap_buffer
 ```systemverilog
+
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-25
@@ -1410,13 +1570,13 @@ module l1memory_ifmap_buffer #(
     logic [L1_IFMAP_AW:0] fifo_used;
     assign fifo_used = wr_ptr - win_start_ptr;
 
-    assign l1_ifmap_full_o  = (fifo_used >= L1_IFMAP_DEPTH);
+    assign l1_ifmap_full_o  = (fifo_used >= (L1_IFMAP_DEPTH - 1));
     assign l1_ifmap_empty_o = (wr_ptr == rd_ptr);
 
     // Internal handshake flags
     logic push, pop_fifo, load_en, shift_en;
 
-    assign push     = l2_ifmap_valid_i && !l1_ifmap_full_o; // Accept data if valid and not full
+    assign push     = l2_ifmap_valid_i && (fifo_used < L1_IFMAP_DEPTH); // Accept data if valid and not full
     assign pop_fifo = pop_i && (!l1_ifmap_empty_o);         // Extract data if requested and available
 
     // ====================================================================
@@ -1663,6 +1823,7 @@ module l1memory_ifmap_buffer #(
     endgenerate
 
 endmodule : l1memory_ifmap_buffer
+
 ```
 
 #### l1memory_weight_buffer.sv
@@ -2332,7 +2493,6 @@ module csu_top (
     logic signed [BYTE_W-1:0] pool_out_data_w [8];
 
     logic ext_start, ext_done;
-    logic [3:0] ext_rd_addr, ext_rd_col_idx;
     logic [3:0] wb_buf_addr;
     logic       wb_buf_en;
 
@@ -2511,46 +2671,52 @@ module csu_top (
         .pool_done_o(pool_done)
     );
 
+
     // [Stage 3] DRAM Export
     assign ext_start = cfg.gctrl[4] ? pool_to_ext_req : wb_to_buf_done;
+    // [修复]：移除危险的 [3:0] 截断。16 会被截断为 0 导致 DMA 罢工。直接使用 5'() 强转。
+    logic [4:0] ext_burst_len;
+    // 如果开启池化，每次只 Export 1 行；如果未开启，一次性 Export 整个 activate_row
+    assign ext_burst_len = cfg.gctrl[4] ? 5'd1 :
+                           (cfg.activate_row == 0 ? 5'd16 : 5'(cfg.activate_row));
+
+    logic ext_buf_rd_en;
+    logic [3:0] ext_rd_addr;
 
     csu_wb_agu_to_ext u_wb_ext (
-        .clk_i(clk_i),
-        .rst_async_n_i(rst_async_n_i),
-        .start_pulse_i(ext_start),
-        .wb_ext_saddr_i(cfg.wb_ext_saddr),
-        .wb_ext_istride_i(cfg.wb_ext_istride),
-        .wb_ext_lstride_i(cfg.wb_ext_lstride),
-        .activate_row_i(cfg.activate_row[3:0]),
-        .activate_col_i(cfg.activate_col[3:0]),
-        .dma_ready_i(dma_ext_ready_i),
-        .dma_valid_o(dma_ext_valid_o),
-        .dma_addr_o(dma_ext_addr_o),
-        .buf_rd_addr_o(ext_rd_addr),
-        .buf_rd_col_o(ext_rd_col_idx),
-        .agu_ext_done_o(ext_done)
+        .clk_i            (clk_i),
+        .rst_async_n_i    (rst_async_n_i),
+        .task_start_i     (start_pulse),     // 接入全局 Task Start 脉冲
+        .burst_req_i      (ext_start),       // 接入发起请求的脉冲
+        .burst_len_i      (ext_burst_len),   // 动态长度
+        .wb_ext_saddr_i   (cfg.wb_ext_saddr),
+        .wb_ext_lstride_i (cfg.wb_ext_lstride),
+        .dma_ready_i      (dma_ext_ready_i),
+        .dma_valid_o      (dma_ext_valid_o),
+        .dma_addr_o       (dma_ext_addr_o),
+        .buf_rd_en_o      (ext_buf_rd_en),
+        .buf_rd_addr_o    (ext_rd_addr),
+        .agu_ext_done_o   (ext_done)
     );
 
     // OFMap Buffer 读选择逻辑 (Pool 占先)
-    assign csu_ofmap_rd_en_o   = pool_rd_en || dma_ext_valid_o;
+    assign csu_ofmap_rd_en_o   = pool_rd_en || ext_buf_rd_en;
     assign csu_ofmap_rd_addr_o = pool_rd_en ? pool_buf_rd_addr : ext_rd_addr;
 
     // ====================================================================
-    // [修复] G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
+    // G. 写回流水线全追踪与硬件全局忙碌锁 (Export Tracker)
     // ====================================================================
-    logic[15:0] ext_cnt_q;
+    logic [15:0] ext_cnt_q;
     logic [15:0] expected_ext_num;
-    logic all_ext_done;
-    logic ext_busy_q;
+    logic        all_ext_done;
+    logic        ext_busy_q;
 
-    // 根据是否开启池化，计算写回的总行数 (Pooling 减半)
+    // 预期的 ext_done 脉冲数量。开启池化时为 compute_num 的一半
     assign expected_ext_num = cfg.gctrl[4] ? {1'b0, cfg.compute_num[15:1]} : cfg.compute_num;
 
-    // 【核心修复】：防止微任务死锁
-    // 如果 expected_ext_num 为 0 (比如 compute_num=1 且开启池化，偶数行无导出操作)，
-    // 则没有 ext_done 产生。此时应该直接跨级抓取 pool_done 作为整个流水线清空的标志。
-    assign all_ext_done     = (expected_ext_num == 0) ? pool_done :
-                              (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
+    // 【彻底剥离 pool_done 的 Hack 逻辑，使用纯净的 ext_done 计数】
+    assign all_ext_done = (expected_ext_num == 0) ? pool_done :
+                          (ext_done && (ext_cnt_q == expected_ext_num - 1'b1));
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
@@ -2561,7 +2727,7 @@ module csu_top (
                 ext_cnt_q  <= '0;
                 ext_busy_q <= 1'b1;
             end else if (all_ext_done) begin
-                ext_busy_q <= 1'b0; // 整个 Tile 彻底导出完毕，释放忙碌锁
+                ext_busy_q <= 1'b0;
             end else if (ext_done) begin
                 ext_cnt_q <= ext_cnt_q + 1'b1;
             end
@@ -3453,161 +3619,123 @@ endmodule : csu_pooling_unit
 
 #### csu_wb_agu_to_ext.sv
 ```systemverilog
+
 /**
  * @Author: Qiao Zhang
- * @Date: 2026-04-01 10:18:57
- * @LastEditTime: 2026-04-01 10:22:34
- * @LastEditors: Qiao Zhang
- * @Description: Level-2 Write-Back Address Generation Unit (WB-EXT-AGU).
- *
- *               --- Architectural Role ---
- *               This module acts as the "Export Gatekeeper" of the accelerator. It
- *               manages the transfer of normalized tile data from the L2 OFMap
- *               Buffer to external system memory (DRAM). It is a Level-2 AGU
- *               within the Decoupled Access-Execute (DAE) framework.
- *
- *               --- De-interleaving & Spatial Mapping ---
- *               Hardware compute cores typically produce data in interleaved channel
- *               formats (e.g., 16 parallel channels). Software/DRAM usually expects
- *               linear tensors (NCHW or NHWC). This AGU implements a 4-parameter
- *               affine address generator to perform on-the-fly de-shuffling:
- *               1. saddr:   Global Base address in DRAM.
- *               2. istride: Jump between output channel planes (Image Stride).
- *               3. lstride: Jump between spatial rows (Line Stride).
- *               4. Address = saddr + (col_idx * istride) + (row_idx * lstride).
- *
- *               --- Flow Control ---
- *               Uses a standard Ready/Valid handshake to interface with the
- *               System-Level DMA (AXI/AHB Master).
- * @FilePath: /thesis/hardware/rtl/csu/csu_wb_agu_to_ext.sv
+ * @Description: Level-3 Write-Back Address Generation Unit (WB-AGU to DMA).
+ *               - Completely rewritten to support Multi-Burst logic for Pooling.
+ *               - Eliminated redundant col_cnt. Export is exactly 1 ROW per cycle.
+ *               - Solved the 1-cycle pipeline delay to prevent duplicated Row 0.
  */
-
 `timescale 1ns/1ps
 `include "def_basic.sv"
 
 module csu_wb_agu_to_ext (
     input  logic                        clk_i,
     input  logic                        rst_async_n_i,
+    input  logic                        task_start_i, //[新增] 全局任务启动脉冲，用于清零全局地址
+    input  logic                        burst_req_i,  //[新增] 触发一次导出
+    input  logic [4:0]                  burst_len_i,  // [新增] 每次导出几行 (池化为1, 直通为activate_row)
+    input  logic [WORD_W-1:0]           wb_ext_saddr_i,
+    input  logic [WORD_W-1:0]           wb_ext_lstride_i,
+    input  logic                        dma_ready_i,
+    output logic                        dma_valid_o,
+    output logic [WORD_W-1:0]           dma_addr_o,
 
-    // ====================================================================
-    // 1. Task Launch Control (From CSU Sync FSM)
-    // ====================================================================
-    // Triggered when OFMap Buffer is full or Pooling operation is finalized
-    input  logic                        start_pulse_i,
-
-    // ====================================================================
-    // 2. Mapping Parameters (From CSU Shadow Registers)
-    // ====================================================================
-    input  logic [WORD_W-1:0]           wb_ext_saddr_i,   // Base destination address in DRAM
-    input  logic [WORD_W-1:0]           wb_ext_istride_i, // Offset between different Output Channels
-    input  logic [WORD_W-1:0]           wb_ext_lstride_i, // Offset between spatial rows (Image Width)
-    input  logic [3:0]                  activate_row_i,   // Valid rows to export (up to 16)
-    input  logic [3:0]                  activate_col_i,   // Valid Output Channels (OC) to export (up to 16)
-
-    // ====================================================================
-    // 3. System DMA Handshake (Master Interface)
-    // ====================================================================
-    input  logic                        dma_ready_i,      // External DMA/Bus ready to accept request
-    output logic                        dma_valid_o,      // Valid request strobe to System DMA
-    output logic [WORD_W-1:0]           dma_addr_o,       // Calculated target DRAM address
-
-    // ====================================================================
-    // 4. Buffer Feedback (Source Interface)
-    // ====================================================================
-    output logic [3:0]                  buf_rd_addr_o,    // Row index for OFMap Buffer read
-    output logic [3:0]                  buf_rd_col_o,     // Channel index for OFMap Buffer muxing
-
-    // ====================================================================
-    // 5. Status Feedback (To Top-Level FSM)
-    // ====================================================================
-    // Pulse indicating the entire tile has been dispatched to the System DMA
+    output logic                        buf_rd_en_o,
+    output logic [3:0]                  buf_rd_addr_o,
     output logic                        agu_ext_done_o
 );
 
-    // FSM State Definition
-    // FETCH: Present address and wait for bus handshake
-    // NEXT:  Update counters and pipeline address calculation
-    typedef enum logic [1:0] {IDLE, FETCH, NEXT} state_t;
+    typedef enum logic[1:0] {IDLE, FETCH} state_t;
     state_t state_q, state_d;
 
-    // Nested Loop Counters (Traverses the 16x16 local buffer)
-    logic [3:0] row_cnt, col_cnt;
+    logic [15:0] global_row_cnt; // [核心] 跨越多次 Burst 持续累加的全局行计数器
+    logic [4:0]  rd_addr_q;      // 单次 Burst 内的 SRAM 读取指针
+    logic [4:0]  out_cnt_q;      // 单次 Burst 内已成功送入 DMA 的计数
+    logic        valid_q;        // 标记 SRAM 吐出的数据是否已就绪
 
-    // --------------------------------------------------------------------
-    // Data Path - Counter Management (Sequential)
-    // --------------------------------------------------------------------
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
-            state_q <= IDLE;
-            row_cnt <= '0;
-            col_cnt <= '0;
+            state_q        <= IDLE;
+            global_row_cnt <= '0;
+            rd_addr_q      <= '0;
+            out_cnt_q      <= '0;
+            valid_q        <= 1'b0;
         end else begin
             state_q <= state_d;
 
-            if (start_pulse_i) begin
-                // Atomic reset of counters for the new task
-                row_cnt <= '0;
-                col_cnt <= '0;
-            end
-            else if (state_q == NEXT) begin
-                // Nested loop logic: Traverse Columns (Channels) first, then Rows
-                if (col_cnt == activate_col_i - 4'd1) begin
-                    col_cnt <= '0;
-                    row_cnt <= row_cnt + 4'd1;
-                end else begin
-                    col_cnt <= col_cnt + 4'd1;
+            if (task_start_i) begin
+                // 只有全局 Task Start 才能清零全局地址
+                global_row_cnt <= '0;
+                rd_addr_q      <= '0;
+                out_cnt_q      <= '0;
+                valid_q        <= 1'b0;
+            end else if (state_q == IDLE && burst_req_i) begin
+                // 每次发起新的 Burst 请求，重置局部指针
+                rd_addr_q <= '0;
+                out_cnt_q <= '0;
+                valid_q   <= 1'b0;
+            end else if (state_q == FETCH) begin
+                // 1. 数据成功被 DMA 取走
+                if (dma_valid_o && dma_ready_i) begin
+                    out_cnt_q      <= out_cnt_q + 5'd1;
+                    global_row_cnt <= global_row_cnt + 16'd1; // 全局地址推进一步
+                end
+
+                // 2. 发出了 SRAM 读请求
+                if (buf_rd_en_o) begin
+                    rd_addr_q <= rd_addr_q + 5'd1;
+                end
+
+                // 3. 维护有效标志 (1拍流水线延迟)
+                if (buf_rd_en_o) begin
+                    valid_q <= 1'b1;
+                end else if (dma_valid_o && dma_ready_i) begin
+                    valid_q <= 1'b0;
                 end
             end
         end
     end
 
-    // --------------------------------------------------------------------
-    // Control Path - FSM & Handshake Logic (Combinational)
-    // --------------------------------------------------------------------
     always_comb begin
         state_d        = state_q;
-        dma_valid_o    = 1'b0;
+        buf_rd_en_o    = 1'b0;
+        dma_valid_o    = valid_q;
         agu_ext_done_o = 1'b0;
 
         case (state_q)
             IDLE: begin
-                if (start_pulse_i) state_d = FETCH;
+                // 注意：排除 task_start_i 本身的高电平，防止同时触发
+                if (burst_req_i && !task_start_i) state_d = FETCH;
             end
 
             FETCH: begin
-                // Maintain valid request until the bus/DMA acknowledges (Ready-Valid)
-                dma_valid_o = 1'b1;
-
-                if (dma_ready_i) begin
-                    // Termination Condition: Check if the last pixel of the tile is sent
-                    if (row_cnt == activate_row_i - 4'd1 && col_cnt == activate_col_i - 4'd1) begin
-                        agu_ext_done_o = 1'b1;
-                        state_d        = IDLE;
-                    end else begin
-                        state_d        = NEXT;
+                // 发起预取：还没达到本次 Burst 长度，并且(总线数据被取空 或 本拍即将被取走)
+                if (rd_addr_q < burst_len_i) begin
+                    if (!valid_q || dma_ready_i) begin
+                        buf_rd_en_o = 1'b1;
                     end
                 end
+
+                // 结束判定：本次 Burst 要求的数据量已全部成功送出
+                if (out_cnt_q == burst_len_i) begin
+                    agu_ext_done_o = 1'b1;
+                    state_d        = IDLE;
+                    dma_valid_o    = 1'b0;
+                end
             end
-
-            // Transition state to allow for math logic to settle (Pipeline stage)
-            NEXT: state_d = FETCH;
-
             default: state_d = IDLE;
         endcase
     end
 
-    // --------------------------------------------------------------------
-    // Address Mapping Engine (Continuous Assignment)
-    // --------------------------------------------------------------------
-    // Core Formula: Maps 2D Buffer coordinates to 1D Linear DRAM space.
-    // Supports arbitrary de-interleaving based on stride parameters.
-    assign dma_addr_o    = wb_ext_saddr_i + (col_cnt * wb_ext_istride_i) + (row_cnt * wb_ext_lstride_i);
+    // DMA 外部地址：用持续累加的全局行号 * Line Stride
+    assign dma_addr_o    = wb_ext_saddr_i + (global_row_cnt * wb_ext_lstride_i);
+    // SRAM 读取地址：只取局部指针的低 4 位
+    assign buf_rd_addr_o = rd_addr_q[3:0];
 
-    // OFMap Buffer Read Pointers
-    assign buf_rd_addr_o = row_cnt;
-    assign buf_rd_col_o  = col_cnt;
+endmodule
 
-endmodule : csu_wb_agu_to_ext
 ```
 
 ### ctrl

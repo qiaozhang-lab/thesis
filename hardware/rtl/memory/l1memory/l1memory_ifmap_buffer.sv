@@ -93,13 +93,13 @@ module l1memory_ifmap_buffer #(
     logic [L1_IFMAP_AW:0] fifo_used;
     assign fifo_used = wr_ptr - win_start_ptr;
 
-    assign l1_ifmap_full_o  = (fifo_used >= L1_IFMAP_DEPTH);
+    assign l1_ifmap_full_o  = (fifo_used >= (L1_IFMAP_DEPTH - 1));
     assign l1_ifmap_empty_o = (wr_ptr == rd_ptr);
 
     // Internal handshake flags
     logic push, pop_fifo, load_en, shift_en;
 
-    assign push     = l2_ifmap_valid_i && !l1_ifmap_full_o; // Accept data if valid and not full
+    assign push     = l2_ifmap_valid_i && (fifo_used < L1_IFMAP_DEPTH); // Accept data if valid and not full
     assign pop_fifo = pop_i && (!l1_ifmap_empty_o);         // Extract data if requested and available
 
     // ====================================================================
