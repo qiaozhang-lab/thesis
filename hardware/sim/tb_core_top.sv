@@ -39,6 +39,7 @@ module tb_core_top();
     logic[31:0]  dma_ext_addr;
     logic signed [7:0]       dma_ext_wdata[16];
     logic        irq;
+    logic sys_has_relu;
 
     assign dma_ext_ready = 1'b1;
 
@@ -49,7 +50,7 @@ module tb_core_top();
         .dma_wgt_en_i(dma_wgt_en), .dma_wgt_addr_i(dma_wgt_addr), .dma_wgt_wdata_i(dma_wgt_wdata),
         .dma_bias_en_i(dma_bias_en), .dma_bias_bank_i(dma_bias_bank), .dma_bias_addr_i(dma_bias_addr), .dma_bias_wdata_i(dma_bias_wdata),
         .dma_ext_ready_i(dma_ext_ready), .dma_ext_valid_o(dma_ext_valid), .dma_ext_addr_o(dma_ext_addr), .dma_ext_wdata_o(dma_ext_wdata),
-        .has_relu_i(1'b1), .has_scale_i(1'b1), .irq_o(irq)
+        .has_relu_i(sys_has_relu), .has_scale_i(1'b1), .irq_o(irq)
     );
 
     // ====================================================================
@@ -62,6 +63,8 @@ module tb_core_top();
     int   local_pool_row ;
     logic is_conv2_phase ;
     logic is_fc1_phase   ;
+    logic is_fc2_phase   ;
+    logic is_fc3_phase   ;
 
     // --- CONV Data ---
     logic [7:0]   img_in[0:28*28-1];
@@ -81,14 +84,32 @@ module tb_core_top();
     // 直接记录 8组 x 16行 = 128 个有效神经元
     logic signed [7:0] fc1_out_raw [0:7][0:15];
 
+    // --- FC2 Data ---
+    logic [127:0] fc2_w_data[0:719];  // 6 组 x 120 长度 = 720
+    logic [31:0]  fc2_b_data[0:95];   // 6 组 x 16 神经元 = 96
+
+    // --- FC3 Data ---
+    logic [127:0] fc3_w_data[0:83];   // 1 组 x 84 长度 = 84
+    logic[31:0]  fc3_b_data[0:15];   // 1 组 x 16 神经元 = 16
+
+    // 捕获 1 组 x 16 行 = 16 个输出槽 (前 10 个有效)
+    logic signed[7:0] fc3_out_raw [0:0][0:15];
+
+
+    // 捕获 6 组 x 16 行 = 96 个输出槽 (前 84 个有效)
+    logic signed [7:0] fc2_out_raw [0:5][0:15];
+
     initial begin
         pending_start_y = 0;
         pending_start_x = 0;
         active_start_y  = 0;
         active_start_x  = 0;
         local_pool_row  = 0;
+        sys_has_relu    = 1'b1;
         is_conv2_phase  = 1'b0;
         is_fc1_phase    = 1'b0;
+        is_fc2_phase    = 1'b0;
+        is_fc3_phase    = 1'b0;
 
         $readmemh("../../hardware/rtl/init_files/conv1/input_image.hex", img_in);
         $readmemh("../../hardware/rtl/init_files/conv1/conv1_weights.hex", conv1_w);
@@ -100,6 +121,12 @@ module tb_core_top();
         $readmemh("../../hardware/rtl/init_files/fc/fc1_weights.hex", fc1_w_data);
         $readmemh("../../hardware/rtl/init_files/fc/fc1_bias.hex", fc1_b_data);
 
+        // initial 块内：
+        $readmemh("../../hardware/rtl/init_files/fc/fc2_weights.hex", fc2_w_data);
+        $readmemh("../../hardware/rtl/init_files/fc/fc2_bias.hex", fc2_b_data);
+
+        $readmemh("../../hardware/rtl/init_files/fc/fc3_weights.hex", fc3_w_data);
+        $readmemh("../../hardware/rtl/init_files/fc/fc3_bias.hex", fc3_b_data);
         for(int i=0; i<32; i++) begin
             for(int j=0; j<32; j++) begin
                 if(i>=2 && i<30 && j>=2 && j<30)
@@ -274,6 +301,117 @@ module tb_core_top();
     endtask
 
     // ====================================================================
+    // FC2 Tasks
+    // ====================================================================
+
+    // 听从指挥！严禁作弊，从 fc1_out_raw 提取前 120 个特征灌入 DMA
+    task static dma_load_fc2_ifmap_run();
+        int count = 0;
+        int grp, rr;
+        for (grp = 0; grp < 8; grp++) begin
+            for (rr = 0; rr < 16; rr++) begin
+                if (count < 120) begin
+                    @(posedge clk);
+                    dma_ifmap_en <= 1'b1;
+                    dma_ifmap_addr <= count[L2_IFMAP_AW-1:0];
+                    dma_ifmap_wdata[0] <= fc1_out_raw[grp][rr]; // FC 输入占领 Col 0
+                    for (int b = 1; b < 23; b++) dma_ifmap_wdata[b] <= 8'h00;
+                    count++;
+                end
+            end
+        end
+        @(posedge clk); dma_ifmap_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc2_weight(input int group);
+        int i, b;
+        for (i = 0; i < 120; i++) begin
+            @(posedge clk);
+            dma_wgt_en <= 1'b1;
+            dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            for (b = 0; b < 16; b++) dma_wgt_wdata[b] <= fc2_w_data[group * 120 + i][b*8 +: 8];
+        end
+        @(posedge clk); dma_wgt_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc2_bias(input int group);
+        int b;
+        for (b = 0; b < 16; b++) begin
+            @(posedge clk);
+            dma_bias_en <= 1'b1;
+            dma_bias_bank <= b[3:0];
+            dma_bias_addr <= 0;
+            dma_bias_wdata <= fc2_b_data[group * 16 + b];
+        end
+        @(posedge clk); dma_bias_en <= 1'b0;
+    endtask
+
+    task static config_and_start_fc2();
+        cpu_write(7'h08, {16'd1, 16'd1});   // compute_num=1, tile_num=1
+        cpu_write(7'h0C, 16'd1);            // ic_num=1
+        cpu_write(7'h10, {16'hFFFF, 16'hFFFF}); // 启用 16行写入
+        cpu_write(7'h34, 120);              // fc_len = 120
+        cpu_write(7'h3C, 120);              // win_fetch_len = 120
+        cpu_write(7'h50, {16'd1, 16'd16});  // activate_col=1, activate_row=16
+        cpu_write(7'h00, 32'h0000_0103);
+    endtask
+
+
+    // ====================================================================
+    // FC3 Tasks
+    // ====================================================================
+    task static dma_load_fc3_ifmap_run();
+        int count = 0;
+        int grp, rr;
+        for (grp = 0; grp < 6; grp++) begin
+            for (rr = 0; rr < 16; rr++) begin
+                if (count < 84) begin // 提取 FC2 的 84 个输出作为 FC3 输入
+                    @(posedge clk);
+                    dma_ifmap_en <= 1'b1;
+                    dma_ifmap_addr <= count[L2_IFMAP_AW-1:0];
+                    dma_ifmap_wdata[0] <= fc2_out_raw[grp][rr]; // FC 输入死守 Col 0
+                    for (int b = 1; b < 23; b++) dma_ifmap_wdata[b] <= 8'h00;
+                    count++;
+                end
+            end
+        end
+        @(posedge clk); dma_ifmap_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc3_weight(input int group);
+        int i, b;
+        for (i = 0; i < 84; i++) begin
+            @(posedge clk);
+            dma_wgt_en <= 1'b1;
+            dma_wgt_addr <= i[L2_WEIGHT_AW-1:0];
+            for (b = 0; b < 16; b++) dma_wgt_wdata[b] <= fc3_w_data[group * 84 + i][b*8 +: 8];
+        end
+        @(posedge clk); dma_wgt_en <= 1'b0;
+    endtask
+
+    task static dma_load_fc3_bias(input int group);
+        int b;
+        for (b = 0; b < 16; b++) begin
+            @(posedge clk);
+            dma_bias_en <= 1'b1;
+            dma_bias_bank <= b[3:0];
+            dma_bias_addr <= 0;
+            dma_bias_wdata <= fc3_b_data[group * 16 + b];
+        end
+        @(posedge clk); dma_bias_en <= 1'b0;
+    endtask
+
+    task static config_and_start_fc3();
+        cpu_write(7'h08, {16'd1, 16'd1});   // compute_num=1, tile_num=1
+        cpu_write(7'h0C, 16'd1);            // ic_num=1
+        cpu_write(7'h10, {16'hFFFF, 16'hFFFF});
+        cpu_write(7'h34, 84);               // fc_len = 84
+        cpu_write(7'h3C, 84);               // win_fetch_len = 84
+        cpu_write(7'h50, {16'd1, 16'd16});  // activate_col=1, activate_row=16
+        cpu_write(7'h00, 32'h0000_0103);
+    endtask
+
+    // ====================================================================
     // 主测试流程
     // ====================================================================
     initial begin
@@ -411,6 +549,73 @@ module tb_core_top();
         end
 
         $display("✅ FC1 Phase Done.");
+
+        // ================= FC2 Phase =================
+        is_fc1_phase = 1'b0; // 关闭 FC1 监听
+        is_fc2_phase = 1'b1; // 开启 FC2 监听
+        $display("🚀 Starting FC2 Phase...");
+
+        // 锁定 IFMap 读 Ping Bank（因为 FC2 只有 1 帧 120 输入，无需 Ping-Pong 换图）
+        set_cfg14(1'b1, 1'b1, 1'b1);
+        cpu_write(7'h00, 32'h0000_0100);
+        @(posedge clk); @(posedge clk);
+        wait(u_core.u_csu.update_active == 1'b0);
+
+        // 依靠 DMA 加载从 FC1 计算得出的 ifmap，以及第 0 组的 w/b
+        dma_load_fc2_ifmap_run();
+        dma_load_fc2_weight(0);
+        dma_load_fc2_bias(0);
+
+        // 6 个组，计算 84 个输出（最后一组有 12 个废数）
+        for (g = 0; g < 6; g++) begin
+            compute_reads_ping = (g % 2 == 0);
+            sel = compute_reads_ping ? 1'b0 : 1'b1; // 运算和加载错开
+
+            set_cfg14(sel, sel, 1'b0);
+            config_and_start_fc2();
+
+            // 在后台通过 DMA 加载下一组
+            if (g < 5) begin
+                dma_load_fc2_weight(g + 1);
+                dma_load_fc2_bias(g + 1);
+            end
+
+            wait(irq == 1'b1);
+            @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+            $display("   - FC2 Group %0d computed.", g);
+        end
+
+        $display("✅ FC2 Phase Done.");
+
+        // ================= FC3 Phase =================
+        is_fc2_phase = 1'b0;
+        is_fc3_phase = 1'b1;
+
+        // 【关键】：FC3 是输出层，关闭 ReLU！保留原始负数值
+        sys_has_relu = 1'b0;
+
+        $display("🚀 Starting FC3 Phase...");
+
+        // 同步总线方向
+        set_cfg14(1'b1, 1'b1, 1'b1);
+        cpu_write(7'h00, 32'h0000_0100);
+        @(posedge clk); @(posedge clk);
+        wait(u_core.u_csu.update_active == 1'b0);
+
+        dma_load_fc3_ifmap_run();
+        dma_load_fc3_weight(0);
+        dma_load_fc3_bias(0);
+
+        // FC3 只有 1 个运算组，读 Ping Bank 即可
+        set_cfg14(1'b0, 1'b0, 1'b0);
+        config_and_start_fc3();
+
+        wait(irq == 1'b1);
+        @(posedge clk); cpu_write(7'h04, 32'h0000_0006); wait(irq == 1'b0);
+        $display("   - FC3 Group 0 computed.");
+
+        $display("✅ FC3 Phase Done. Full Network Inference Completed!");
+
         export_results();
         $finish;
     end
@@ -472,6 +677,47 @@ module tb_core_top();
         end
     end
 
+    int fc2_tile_idx;
+    int fc2_row_idx;
+    always @(posedge clk, negedge rst_n) begin
+        if(!rst_n) begin
+            fc2_tile_idx <= '0;
+            fc2_row_idx  <= '0;
+        end else begin
+            if (is_fc2_phase && dma_ext_valid) begin
+                fc2_out_raw[fc2_tile_idx][fc2_row_idx] = dma_ext_wdata[0];
+
+                if (fc2_row_idx == 15) begin
+                    fc2_row_idx <= 0;
+                    fc2_tile_idx <= fc2_tile_idx + 1;
+                end else begin
+                    fc2_row_idx <= fc2_row_idx + 1;
+                end
+            end
+        end
+    end
+
+
+    int fc3_tile_idx;
+    int fc3_row_idx;
+    always @(posedge clk, negedge rst_n) begin
+        if(!rst_n) begin
+            fc3_tile_idx <= '0;
+            fc3_row_idx  <= '0;
+        end else begin
+            if (is_fc3_phase && dma_ext_valid) begin
+                fc3_out_raw[fc3_tile_idx][fc3_row_idx] = dma_ext_wdata[0];
+
+                if (fc3_row_idx == 15) begin
+                    fc3_row_idx <= 0;
+                    fc3_tile_idx <= fc3_tile_idx + 1;
+                end else begin
+                    fc3_row_idx <= fc3_row_idx + 1;
+                end
+            end
+        end
+    end
+
     // 导出所有结果
     task static export_results();
         int fd1, fd2, fd3;
@@ -479,6 +725,12 @@ module tb_core_top();
 
         logic [47:0] p1;
         logic [127:0] p2;
+
+        // FC2 纯净输出 (自动去除最后一组补齐的 12 个废弃通道)
+        int fd4;
+
+        // FC3 纯净输出 (自动去除后面补齐的 6 个废弃通道)
+        int fd5;
 
         // CONV 1
         fd1 = $fopen("tb_conv1_ofmap.hex", "w");
@@ -515,6 +767,24 @@ module tb_core_top();
         end
         $fclose(fd3);
         $display("✅ Files Exported Successfully!");
+
+        fd4 = $fopen("tb_fc2_ofmap.hex", "w");
+        for (grp = 0; grp < 6; grp++) begin
+            for (rr = 0; rr < 16; rr++) begin
+                if ((grp * 16 + rr) < 84) begin
+                    $fdisplay(fd4, "%02x", fc2_out_raw[grp][rr] & 8'hFF);
+                end
+            end
+        end
+        $fclose(fd4);
+
+        fd5 = $fopen("tb_fc3_ofmap.hex", "w");
+        for (rr = 0; rr < 16; rr++) begin
+            if (rr < 10) begin
+                $fdisplay(fd5, "%02x", fc3_out_raw[0][rr] & 8'hFF);
+            end
+        end
+        $fclose(fd5);
     endtask
 
     task automatic watchdog(input time timeout, input string msg = "Watchdog timeout!");
