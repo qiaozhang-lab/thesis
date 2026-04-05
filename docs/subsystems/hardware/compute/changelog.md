@@ -10,19 +10,23 @@
 - [Heterogeneous PE Changelog](#heterogeneous-pe-changelog)
     - [Added](#added-1)
 - [16x16 Heterogeneous Systolic Array Top Changelog](#16x16-heterogeneous-systolic-array-top-changelog)
-  - [\[1.0.0\] - 2026-03-23](#100---2026-03-23)
+  - [\[1.1.0\] - 2026-03-29](#110---2026-03-29)
     - [Added](#added-2)
-  - [\[1.0.1\] - 2026-03-13](#101---2026-03-13)
-    - [Added](#added-3)
+    - [Changed](#changed)
+  - [\[1.0.0\] - 2026-03-09](#100---2026-03-09)
+    - [Initial Release](#initial-release)
 - [De-skew FIFOs Changelog](#de-skew-fifos-changelog)
+  - [\[1.0.0\] - 2026-03-23](#100---2026-03-23)
+    - [Added](#added-3)
+- [Post-Processing \& Streaming Pooling Engine Changelog](#post-processing--streaming-pooling-engine-changelog)
   - [\[1.0.0\] - 2026-03-23](#100---2026-03-23-1)
     - [Added](#added-4)
-- [Post-Processing \& Streaming Pooling Engine Changelog](#post-processing--streaming-pooling-engine-changelog)
-  - [\[1.0.0\] - 2026-03-23](#100---2026-03-23-2)
-    - [Added](#added-5)
 - [Compute Subsystem Top Changelog](#compute-subsystem-top-changelog)
-  - [\[1.0.0\] - 2026-03-24](#100---2026-03-24)
-    - [Added](#added-6)
+  - [\[1.1.0\] - 2026-04-05](#110---2026-04-05)
+    - [Added](#added-5)
+    - [Changed](#changed-1)
+  - [\[1.0.0\] - 2026-03-29](#100---2026-03-29)
+    - [Initial Release](#initial-release-1)
 
 ---
 # Systolic PE Changelog
@@ -52,22 +56,22 @@
 ---
 # 16x16 Heterogeneous Systolic Array Top Changelog
 
-## [1.0.0] - 2026-03-23
+## [1.1.0] - 2026-03-29
 ### Added
-* Initial release of the `systolic_top` module.
-* Instantiated 16x16 PE mesh (256 MAC units total).
-* Introduced Heterogeneous Architecture: Col 0 utilizes `fc_pe`, Cols 1-15 utilize `conv_pe`.
-* Added glitch-free Integrated Clock Gating (ICG) to power-down Cols 1-15 during FC Mode.
-* Replaced traditional wide 2D broadcast buses with a vertical 32-bit daisy-chain (`drain_chain`) for highly routable Bias preloading and Result draining.
-* fully interconnected all PEs using `stream_if` valid/ready handshaking.
+- Implemented **Integrated Clock Gating (ICG)** for Columns 1-15.
+- Added `clk_en_latch` to ensure glitch-free clock gating.
+- Integrated `bias_serial_i` for top-down bias injection.
 
-## [1.0.1] - 2026-03-13
-### Added
-* Completed top-level integration testbench (`tb_systolic_top.sv`).
-* Added `drain_and_capture` verification task for serial-to-parallel matrix reconstruction.
-* Added Test Case for Clock Gating validation (verifying Column 0 functionality while gated columns hold state).
-* Verified signed arithmetic propagation across the 16x16 grid for CONV operations.
-*
+### Changed
+- Refined the heterogeneous PE instantiation logic (Separation of `fc_pe` and `conv_pe`).
+- Updated boundary mapping to use `stream_if` for improved code readability.
+
+## [1.0.0] - 2026-03-09
+### Initial Release
+- Basic $16 \times 16$ grid instantiation.
+- Implemented vertical daisy-chain for result draining.
+- Support for West and North data entry.
+
 ---
 # De-skew FIFOs Changelog
 
@@ -96,11 +100,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ---
 # Compute Subsystem Top Changelog
 
-## [1.0.0] - 2026-03-24
+## [1.1.0] - 2026-04-05
 ### Added
-* Initial release of the `compute_top` ultimate wrapper.
-* Integrated `systolic_top`, `post_process`, `deskew_fifo`, and `streaming_pool`.
-* Added **Serial Bias Preloading FSM** to serialize 512-bit bias vectors into a 16-cycle injection stream, greatly easing top-level routing congestion.
-* Added **Systolic Draining Engine** (`drain_en_sys`) to stagger the extraction of MAC results, perfectly tracking the diagonal systolic wavefront.
-* Connected `drain_en_sys` directly to `deskew_valid_in` for seamless post-processing synchronization.
-* Authored `tb_compute_top.sv` with Back-to-Back, Mode-Swapping, and Streaming Pooling stress tests.
+- Implemented Reverse-Order Bias Serialization logic.
+- Added Systolic Draining Engine (staggered `drain_en_sys`).
+- Integrated `deskew_fifo` for output vector synchronization.
+
+### Changed
+- Connected `systolic_top` East/South ready signals to `1'b1` to prevent logic stalls.
+- Expanded PPU integration to support dynamic scaling (`shift_num_i`).
+
+## [1.0.0] - 2026-03-29
+### Initial Release
+- Structural top-level wrapper for Systolic Array and PPU.
+
+---
+**Author:** Qiao Zhang

@@ -1,6 +1,8 @@
 /**
  * @Author: Qiao Zhang
- * @Date: 2026-03-25
+ * @Date: 2026-03-08 18:22:01
+ * @LastEditTime: 2026-04-05 14:18:03
+ * @LastEditors: Qiao Zhang
  * @Description: L1 Input Feature Map (IFMap) Buffer & Wavefront Generator.
  *
  *               ================ Architecture Overview ================
@@ -29,89 +31,81 @@
  *                    directly to Column 0.
  *                  - Unused columns are strictly zeroed out to prevent downstream
  *                    combinational logic from toggling (saving dynamic power).
- * @FilePath: /thesis/hardware/rtl/memory/l1memory/l1memory_ifmap_buffer.sv
+ *
+ * @FilePath: /thesis/hardware/rtl/compute/protocol/stream_if.sv
  */
 
 `timescale 1ns/1ps
+`include "def_basic.sv"
 `include "def_memory.sv"
 
 module l1memory_ifmap_buffer #(
-    parameter int SR_CHAIN_WIDTH = BANK_NUM_W // Number of columns feeding into the compute array
+    parameter int SR_CHAIN_WIDTH = BANK_NUM_W
 )(
     input  logic                        clk_i,
     input  logic                        rst_async_n_i,
 
-    // ====================================================================
-    // 1. Control and Status Unit (CSU) Interface
-    // ====================================================================
-    input  logic                        fc_mode_i,               // High for Fully Connected layers (bypasses shifting/skew)
-    input  logic                        skew_en_i,               // High to enable diagonal staircase delay (Systolic Array mode)
-    input  logic [KERNEL_WIDTH-1:0]     kernel_w_i,              // Filter width (K_w)
-    input  logic [KERNEL_WIDTH-1:0]     kernel_h_i,              // Filter height (K_h)
-    input  logic [BANK_NUM_W-1:0]       l1_ifmap_mask_i,         // Bitmask for active columns (1 = active, 0 = isolate)
+    // -------------------------------------------------------------------------
+    // Control and Status Unit (CSU) Interface
+    // -------------------------------------------------------------------------
+    input  logic                        fc_mode_i,       // High for FC layers (bypasses shift/skew)
+    input  logic                        skew_en_i,       // High to enable diagonal staircase delay
+    input  logic [KERNEL_WIDTH-1:0]     kernel_w_i,      // Filter width (K_w)
+    input  logic [KERNEL_WIDTH-1:0]     kernel_h_i,      // Filter height (K_h)
+    input  logic [BANK_NUM_W-1:0]       l1_ifmap_mask_i, // Active column bitmask (1=active, 0=isolated)
 
-    output logic                        conv_row_has_fed_o,        // Flags that 1 full row of a filter window has been processed
-    output logic                        conv_win_has_fed_o,        // Flags that an entire KxK window has been processed
+    output logic                        conv_row_has_fed_o, // High when 1 full row has been shifted
+    output logic                        conv_win_has_fed_o, // High when entire KxK window is processed
 
-    input  logic                        pop_i,                   // Pull request from the downstream compute array
-    input  logic                        reload_i,                // Synchronous reset/flush for the FIFO pointers
-    input  logic                        is_multi_input_channels_i, // High if switching across channels (alters pointer backtracking)
+    input  logic                        pop_i,           // Request from compute array
+    input  logic                        reload_i,        // Sync reset/flush for FIFO pointers
+    input  logic                        is_multi_input_channels_i, // High if switching channels
 
-    // ====================================================================
-    // 2. L2 IFMAP SRAM Interface (Producer)
-    // ====================================================================
-    input  logic                        l2_ifmap_valid_i,        // High when incoming data from L2 is valid
-    input  logic [L1_IFMAP_WIDTH-1:0]   l2_ifmap_we_i,           // Byte/Word enable mask for L2 data
-    input  logic signed [INT_W-1:0]     l2_ifmap_data_i[L1_IFMAP_WIDTH], // Wide parallel data fetched from L2
+    // -------------------------------------------------------------------------
+    // L2 IFMAP SRAM Interface (Producer)
+    // -------------------------------------------------------------------------
+    input  logic                        l2_ifmap_valid_i,
+    input  logic [L1_IFMAP_WIDTH-1:0]   l2_ifmap_we_i,   // Byte write enable mask
+    input  logic signed [BYTE_W-1:0]    l2_ifmap_data_i[L1_IFMAP_WIDTH],
 
-    output logic                        l1_ifmap_full_o,         // Backpressure signal to L2 (stop sending)
-    output logic                        l1_ifmap_empty_o,        // Status signal indicating no data available
+    output logic                        l1_ifmap_almost_full_o,
+    output logic                        l1_ifmap_empty_o,
 
-    // ====================================================================
-    // 3. Compute Array Interface (Consumer)
-    // ====================================================================
-    output logic                        ifmap_valid_o[SR_CHAIN_WIDTH], // Valid flag for each respective column
-    output logic signed [INT_W-1:0]     ifmap_data_o[SR_CHAIN_WIDTH]   // Data heading into the Systolic Array MACs
+    // -------------------------------------------------------------------------
+    // Compute Array Interface (Consumer)
+    // -------------------------------------------------------------------------
+    output logic                        ifmap_valid_o [SR_CHAIN_WIDTH],
+    output logic signed [BYTE_W-1:0]    ifmap_data_o [SR_CHAIN_WIDTH]
 );
 
-    // ====================================================================
+    // -------------------------------------------------------------------------
     // PART 1: FWFT Elastic FIFO & Pointer Management
-    // ====================================================================
-    // Memory array for the FIFO. Sized to hold `L1_IFMAP_DEPTH` rows,
-    // where each row is a wide vector of `L1_IFMAP_WIDTH` elements.
-    logic signed [INT_W-1:0] mems[L1_IFMAP_DEPTH][L1_IFMAP_WIDTH];
+    // -------------------------------------------------------------------------
+    logic signed [BYTE_W-1:0] mems [L1_IFMAP_DEPTH][L1_IFMAP_WIDTH];
+    logic signed [BYTE_W-1:0] fwft_data [L1_IFMAP_WIDTH];
 
-    // Combinational output of the FIFO (First-Word Fall-Through)
-    logic signed [INT_W-1:0] fwft_data[L1_IFMAP_WIDTH];
-
-    // Pointers for circular buffer management
-    logic [L1_IFMAP_AW:0] wr_ptr;        // Write pointer (L2 side)
-    logic [L1_IFMAP_AW:0] rd_ptr;        // Read pointer (Compute side)
-    logic [L1_IFMAP_AW:0] win_start_ptr; // "Anchor" pointer. Remembers the start of the current sliding window
-
-    // FIFO utilization logic (uses extra MSB to distinguish Full vs Empty)
+    logic [L1_IFMAP_AW:0] wr_ptr;
+    logic [L1_IFMAP_AW:0] rd_ptr;
+    logic [L1_IFMAP_AW:0] win_start_ptr;
     logic [L1_IFMAP_AW:0] fifo_used;
-    assign fifo_used = wr_ptr - win_start_ptr;
 
-    assign l1_ifmap_full_o  = (fifo_used >= (L1_IFMAP_DEPTH - 1));
-    assign l1_ifmap_empty_o = (wr_ptr == rd_ptr);
+    assign fifo_used              = wr_ptr - win_start_ptr;
+    assign l1_ifmap_almost_full_o = (fifo_used >= (L1_IFMAP_AW+1)'(L1_IFMAP_DEPTH - 1));
+    assign l1_ifmap_empty_o       = (wr_ptr == rd_ptr);
 
-    // Internal handshake flags
     logic push, pop_fifo, load_en, shift_en;
+    assign push     = l2_ifmap_valid_i && (fifo_used < (L1_IFMAP_AW+1)'(L1_IFMAP_DEPTH));
+    assign pop_fifo = pop_i && (!l1_ifmap_empty_o);
 
-    assign push     = l2_ifmap_valid_i && (fifo_used < L1_IFMAP_DEPTH); // Accept data if valid and not full
-    assign pop_fifo = pop_i && (!l1_ifmap_empty_o);         // Extract data if requested and available
-
-    // ====================================================================
-    // FIFO Pointer Control with 2D Window Backtracking Logic
-    // ====================================================================
+    // FIFO Pointer Control with 2D Window Backtracking
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin : fifo_pointers
         if (!rst_async_n_i) begin
             wr_ptr        <= '0;
             rd_ptr        <= '0;
             win_start_ptr <= '0;
         end else begin
-            // 剥离 Reload 与 Push 的绝对互斥，允许 Reload 当拍进行首个有效数据的抓取
+            // Decouple Reload from Push mutual exclusivity.
+            // This allows capturing the first valid data on the same cycle as a Reload.
             if (reload_i) begin
                 win_start_ptr <= '0;
                 rd_ptr        <= '0;
@@ -119,11 +113,12 @@ module l1memory_ifmap_buffer #(
                     for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
                         mems[0][i] <= l2_ifmap_we_i[i] ? l2_ifmap_data_i[i] : '0;
                     end
-                    wr_ptr <= (L1_IFMAP_AW+1)'(1); // 复位同时写入首个数据
+                    wr_ptr <= (L1_IFMAP_AW+1)'(1);
                 end else begin
                     wr_ptr <= '0;
                 end
             end else begin
+                // Standard write operation
                 if (push) begin
                     for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
                         mems[wr_ptr[L1_IFMAP_AW-1:0]][i] <= l2_ifmap_we_i[i] ? l2_ifmap_data_i[i] : '0;
@@ -131,6 +126,7 @@ module l1memory_ifmap_buffer #(
                     wr_ptr <= wr_ptr + 1'b1;
                 end
 
+                // Read pointer and window anchor management
                 if (!fc_mode_i) begin
                     if (conv_win_has_fed_o) begin
                         if (!is_multi_input_channels_i) begin
@@ -143,6 +139,7 @@ module l1memory_ifmap_buffer #(
                         rd_ptr <= rd_ptr + 1'b1;
                     end
                 end else begin
+                    // Simple FIFO behavior in FC mode
                     if (pop_fifo) begin
                         rd_ptr        <= rd_ptr + 1'b1;
                         win_start_ptr <= win_start_ptr + 1'b1;
@@ -152,30 +149,26 @@ module l1memory_ifmap_buffer #(
         end
     end : fifo_pointers
 
-    // FWFT Output: Asynchronously expose the memory array output based on current rd_ptr.
-    // This removes 1 cycle of latency, allowing 0-bubble pipeline stalls.
+    // Asynchronous FWFT Output (0-bubble pipeline)
     always_comb begin
         for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
             fwft_data[i] = mems[rd_ptr[L1_IFMAP_AW-1:0]][i];
         end
     end
 
-    // ====================================================================
+    // -------------------------------------------------------------------------
     // PART 2: Shift Register FSM (Row Sliding & Concatenation)
-    // ====================================================================
-    // This FSM takes a wide IFMAP row and shifts it cycle-by-cycle to feed
-    // the compute array, imitating a horizontal sliding window (Width = K_w).
+    // -------------------------------------------------------------------------
     typedef enum logic {
-        IDLE,  // Wait for request; Load wide row from FIFO when requested
-        SHIFT  // Shift the loaded row left by 1 element per cycle
+        IDLE,
+        SHIFT
     } sr_state_t;
 
     sr_state_t sr_state_q, sr_state_d;
 
-    logic[KERNEL_WIDTH-1:0] cnt_k_w; // Tracks horizontal shifts (columns in window)
-    logic[KERNEL_WIDTH-1:0] row_cnt; // Tracks vertical shifts (rows in window)
+    logic [KERNEL_WIDTH-1:0] cnt_k_w;
+    logic [KERNEL_WIDTH-1:0] row_cnt;
 
-    // FSM State and Counter Updates
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
             sr_state_q <= IDLE;
@@ -189,16 +182,12 @@ module l1memory_ifmap_buffer #(
             sr_state_q <= sr_state_d;
 
             if (!fc_mode_i) begin
-                // Track Window Width (K_w)
-                // If a new row is loaded and K_w > 1, start counting shifts
                 if (sr_state_q == IDLE && load_en && (kernel_w_i > 1)) begin
                     cnt_k_w <= '0;
                 end else if (sr_state_q == SHIFT) begin
                     cnt_k_w <= cnt_k_w + 1'b1;
                 end
 
-                // Track Window Height (K_h)
-                // Whenever a full row is finished shifting, increment the row counter
                 if (conv_row_has_fed_o) begin
                     if (row_cnt == kernel_h_i - 1'b1) row_cnt <= '0;
                     else                              row_cnt <= row_cnt + 1'b1;
@@ -207,7 +196,6 @@ module l1memory_ifmap_buffer #(
         end
     end
 
-    // FSM Next-State Logic and Flag Generation
     always_comb begin
         sr_state_d         = sr_state_q;
         conv_row_has_fed_o = 1'b0;
@@ -218,102 +206,79 @@ module l1memory_ifmap_buffer #(
         if (!fc_mode_i) begin
             case (sr_state_q)
                 IDLE: begin
-                    // Compute array is ready (`pop_i`) AND data is available
                     if (pop_i && !l1_ifmap_empty_o) begin
-                        load_en = 1'b1; // Load fresh wide vector from FIFO into Shift Register
-
+                        load_en = 1'b1;
                         if (kernel_w_i == 1) begin
-                            // Special Case: 1xN Convolution. No shifting required.
                             conv_row_has_fed_o = 1'b1;
                             if (row_cnt == kernel_h_i - 1'b1) conv_win_has_fed_o = 1'b1;
                         end else begin
-                            // Standard Case: Move to SHIFT to start sliding horizontally
                             sr_state_d = SHIFT;
                         end
                     end
                 end
-
                 SHIFT: begin
-                    shift_en = 1'b1; // Trigger shift register to move data left
-
-                    // Note: cnt_k_w reaches (kernel_w_i - 2) because IDLE cycle provides the 1st element
+                    shift_en = 1'b1;
                     if (cnt_k_w == kernel_w_i - 2) begin
-                        conv_row_has_fed_o = 1'b1; // Finished shifting this row
-                        if (row_cnt == kernel_h_i - 1'b1) conv_win_has_fed_o = 1'b1; // Finished all rows
-                        sr_state_d = IDLE;       // Go back to fetch the next row
+                        conv_row_has_fed_o = 1'b1;
+                        if (row_cnt == kernel_h_i - 1'b1) conv_win_has_fed_o = 1'b1;
+                        sr_state_d = IDLE;
                     end
                 end
             endcase
         end
     end
 
-    // The actual hardware Shift Register
-    logic signed[INT_W-1:0] sr_chain[L1_IFMAP_WIDTH];
+    logic signed [BYTE_W-1:0] sr_chain[L1_IFMAP_WIDTH];
 
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin
         if (!rst_async_n_i) begin
             for (int i = 0; i < L1_IFMAP_WIDTH; i++) sr_chain[i] <= '0;
         end else if (!fc_mode_i) begin
             if (load_en) begin
-                // Parallel Load: Snatch the full FWFT width directly
-                for (int i = 0; i < L1_IFMAP_WIDTH; i++) sr_chain[i] <= fwft_data[i];
+                for (int i = 0; i < L1_IFMAP_WIDTH; i++) begin
+                    sr_chain[i] <= fwft_data[i];
+                end
             end else if (shift_en) begin
-                // Serial Shift: Move everything down by 1 index (sliding window right)
-                for (int i = 0; i < L1_IFMAP_WIDTH - 1; i++) sr_chain[i] <= sr_chain[i+1];
+                for (int i = 0; i < L1_IFMAP_WIDTH - 1; i++) begin
+                    sr_chain[i] <= sr_chain[i+1];
+                end
                 sr_chain[L1_IFMAP_WIDTH-1] <= '0;
             end
         end
     end
 
-    // ====================================================================
+    // -------------------------------------------------------------------------
     // PART 3: Skew Engine & FC Bypass Routing
-    // ====================================================================
-    logic signed [INT_W-1:0] head_data [BANK_NUM_W];
-    logic                    head_valid[BANK_NUM_W];
+    // -------------------------------------------------------------------------
+    logic signed [BYTE_W-1:0] head_data [BANK_NUM_W];
+    logic                     head_valid[BANK_NUM_W];
 
-    // Data Selection (Muxing) before Skew
     always_comb begin
         for (int i = 0; i < BANK_NUM_W; i++) begin
             if (fc_mode_i) begin
-                // FC Mode: Only Bank 0 receives data directly from the FIFO.
-                // All other banks are isolated to 0 to save dynamic power.
                 head_data[i]  = (i == 0 && pop_fifo && l1_ifmap_mask_i[0]) ? fwft_data[0] : '0;
                 head_valid[i] = (i == 0 && pop_fifo && l1_ifmap_mask_i[0]);
             end else begin
-                // CONV Mode: Select between raw FWFT data (cycle 0) or Shifted data (cycle 1+)
-                logic signed [INT_W-1:0] current_val;
+                logic signed [BYTE_W-1:0] current_val;
                 if (load_en)       current_val = fwft_data[i];
                 else if (shift_en) current_val = sr_chain[i+1];
                 else               current_val = '0;
 
-                // Apply Operand Isolation mask
                 head_data[i]  = l1_ifmap_mask_i[i] ? current_val : '0;
                 head_valid[i] = (load_en || shift_en) && l1_ifmap_mask_i[i];
             end
         end
     end
 
-    // --------------------------------------------------------------------
-    // Diagonal Skew Register Generation
-    // --------------------------------------------------------------------
-    // Creates a staggered delay for a 2D Systolic Array:
-    // Col 0: No delay
-    // Col 1: 1 cycle delay
-    // Col 2: 2 cycle delay
-    // ...
-    // Col N: N cycle delay
+    // Diagonal Skew Register Generation (Wavefront Alignment)
     generate
         for (genvar j = 0; j < BANK_NUM_W; j++) begin : gen_ifmap_skew_lanes
-
             if (j == 0) begin : gen_row_0
-                // Column 0 never requires a skew delay
                 assign ifmap_valid_o[0] = fc_mode_i ? (pop_fifo && l1_ifmap_mask_i[0]) : head_valid[0];
                 assign ifmap_data_o[0]  = fc_mode_i ? fwft_data[0]                     : head_data[0];
-
             end else begin : gen_row_delayed
-                // Columns 1 to N require shifting pipeline registers
-                logic signed [INT_W-1:0] skew_data[j-1:0];
-                logic                    skew_valid[j-1:0];
+                logic signed [BYTE_W-1:0] skew_data[j-1:0];
+                logic                     skew_valid[j-1:0];
 
                 always_ff @(posedge clk_i or negedge rst_async_n_i) begin
                     if (!rst_async_n_i) begin
@@ -322,13 +287,11 @@ module l1memory_ifmap_buffer #(
                             skew_valid[k] <= 1'b0;
                         end
                     end else if (fc_mode_i || reload_i) begin
-                        // Flush skew registers during reset/reload or FC Mode (bypassed)
                         for (int k = 0; k < j; k++) begin
                             skew_data[k]  <= '0;
                             skew_valid[k] <= 1'b0;
                         end
                     end else if (skew_en_i) begin
-                        // Shift data down the pipeline delay line
                         skew_data[0]  <= head_data[j];
                         skew_valid[0] <= head_valid[j];
                         for (int k = 1; k < j; k++) begin
@@ -337,8 +300,6 @@ module l1memory_ifmap_buffer #(
                         end
                     end
                 end
-
-                // In FC mode, Columns > 0 are disabled completely
                 assign ifmap_valid_o[j] = fc_mode_i ? 1'b0 : skew_valid[j-1];
                 assign ifmap_data_o[j]  = fc_mode_i ? '0   : skew_data[j-1];
             end

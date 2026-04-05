@@ -21,7 +21,8 @@
   - [Key Features](#key-features-4)
 - [Compute Subsystem Top (The Ultimate Compute Engine)](#compute-subsystem-top-the-ultimate-compute-engine)
   - [Overview](#overview-5)
-  - [Key Features](#key-features-5)
+  - [Sub-Modules](#sub-modules)
+  - [Dataflow Summary](#dataflow-summary)
 
 ---
 # Systolic Processing Element (PE) & Multiplier
@@ -54,17 +55,18 @@ While it retains full backward compatibility with the standard `conv_pe` to supp
 ---
 # 16x16 Heterogeneous Systolic Array Top
 
-## Overview
-The `systolic_top` is the computational heart of the AI Accelerator. It instantiates a 16x16 2D mesh of Processing Elements (PEs) designed to execute highly parallel Multiply-Accumulate (MAC) operations for Convolutional Neural Networks (CNNs) and Fully Connected (FC) networks.
+This directory contains the top-level implementation of the Systolic Array accelerator. It integrates multiple Processing Elements (PEs) into a high-performance grid optimized for both Convolutional (CONV) and Fully-Connected (FC) neural network layers.
 
-This design introduces a **Heterogeneous Architecture**:
-Instead of treating all PEs identically, the array is specialized. Column 0 uses a distinct `fc_pe` to handle 1D broadcast features for FC layers, while Columns 1–15 use standard `conv_pe`s. To maximize energy efficiency, Columns 1–15 are physically decoupled from the clock tree during FC operations using an integrated Clock Gating cell.
+## Overview
+The `systolic_top` module implements a $16 \times 16$ grid with a **heterogeneous architecture**. Unlike traditional homogeneous arrays, this design features specialized PEs in the first column to handle FC-specific data broadcasting, while the remaining columns are optimized for power-efficient convolution.
 
 ## Key Features
-* **Heterogeneous Grid**: Seamless support for both 2D wavefront computations (CONV) and 1D vector-matrix multiplications (FC) on the same fabric.
-* **Integrated Clock Gating (ICG)**: Unused columns are strictly clock-gated during FC mode, slashing dynamic power consumption.
-* **Vertical Daisy-Chain Preload/Drain**: Eliminates traditional, routing-heavy 2D multiplexer trees. Biases are shifted down serially (1D-to-2D distribution), and 32-bit results are drained downwards through a localized shift-register paradigm.
-* **Robust Stream Interconnects**: Every PE-to-PE connection uses a fully valid/ready handshaked `stream_if`, guaranteeing zero data corruption even under extreme array-wide backpressure.
+- **Heterogeneous PE Design:**
+    - Column 0: Hybrid PEs (`fc_pe`) supporting FC/CONV modes.
+    - Columns 1-15: Streamlined PEs (`conv_pe`) for CONV-only operations.
+- **Power Management:** Fine-grained clock gating for the CONV-only columns during FC mode.
+- **Vertical Daisy-Chain:** Integrated 32-bit path for high-speed result draining and serial bias injection.
+- **Standardized Streaming:** Utilizes `stream_if` (valid/ready handshaking) for all inter-PE communication.
 
 ---
 # De-skew FIFOs (Wavefront Aligner)
@@ -101,12 +103,15 @@ This subsystem is highly modular and stream-oriented, applying on-the-fly mathem
 # Compute Subsystem Top (The Ultimate Compute Engine)
 
 ## Overview
-The `compute_top` is the highest-level wrapper for the entire Neural Network execution engine. It integrates the 16x16 Heterogeneous Systolic Array with the complete "Write-Back" post-processing pipeline.
+The `compute_top` module is the top-level entity for the arithmetic heart of the accelerator. It encapsulates the $16 \times 16$ systolic array and all the necessary logic to transform raw partial sums into finalized, quantized feature maps.
 
-By taking in raw 8-bit IFMaps and Weights from the L1 Memory Buffers, it handles the entire lifecycle of a Neural Network layer: MAC computation, hardware Clock Gating, Bias injection, ReLU activation, INT32-to-INT8 Quantization, diagonal wavefront De-skewing, and 2x2 Streaming Pooling.
+## Sub-Modules
+- **systolic_top:** The $16 \times 16$ PE grid.
+- **post_process:** Combinational ReLU and Scaling unit.
+- **deskew_fifo:** Temporal alignment buffer for systolic outputs.
 
-## Key Features
-* **End-to-End Datapath**: Seamlessly integrates `systolic_top`, `post_process` (PPU), `deskew_fifo`, and `streaming_pool`.
-* **Parallel-to-Serial Bias FSM**: Converts a dense 512-bit wide bias vector into a 16-cycle serial stream, drastically reducing the physical routing congestion into the systolic grid.
-* **Diagonal Draining Engine**: Automatically staggers the `drain_en` signal across the 16 columns to perfectly match the natural diagonal finishing time of the systolic array wavefront.
-* **Hot-Swappable Modes**: Can dynamically switch between 2D CONV modes, 1D FC modes, and various Pooling/Quantization modes without resetting the entire chip.
+## Dataflow Summary
+1. **Load:** Biases are shifted in serially (16 cycles).
+2. **Execute:** IFMaps and Weights are streamed in via West/North ports.
+3. **Drain:** Results are shifted out vertically (triggered by `drain_en_i`).
+4. **Finalize:** Results are deskewed and presented as a synchronized 16-word vector.

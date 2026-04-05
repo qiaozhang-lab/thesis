@@ -12,10 +12,10 @@
   - [1. Dual-Mode Datapath Routing](#1-dual-mode-datapath-routing)
   - [2. Deadlock Prevention \& Handshake Masking](#2-deadlock-prevention--handshake-masking)
   - [3. Power Isolation](#3-power-isolation)
-- [16x16 Heterogeneous Systolic Array Top Micro-Architecture Detail](#16x16-heterogeneous-systolic-array-top-micro-architecture-detail)
-  - [1. Heterogeneous PE Placement](#1-heterogeneous-pe-placement)
-  - [2. Glitch-Free Clock Gating](#2-glitch-free-clock-gating)
-  - [3. Network-on-Chip (NoC) Interconnects](#3-network-on-chip-noc-interconnects)
+- [Systolic Array Architecture](#systolic-array-architecture)
+  - [1. Heterogeneous Organization](#1-heterogeneous-organization)
+  - [2. Power-Saving Clock Gating](#2-power-saving-clock-gating)
+  - [3. Dataflow \& Draining](#3-dataflow--draining)
 - [De-skew FIFOs Micro-Architecture Detail](#de-skew-fifos-micro-architecture-detail)
   - [1. Static Shift Register Chains](#1-static-shift-register-chains)
   - [2. Valid Signal Consolidation](#2-valid-signal-consolidation)
@@ -28,9 +28,10 @@
     - [Stage 3: Vertical Pooling (Inter-row)](#stage-3-vertical-pooling-inter-row)
     - [Stage 4: Output Packing](#stage-4-output-packing)
 - [Compute Subsystem Top Micro-Architecture Detail](#compute-subsystem-top-micro-architecture-detail)
-  - [1. Serial Bias Preloading FSM](#1-serial-bias-preloading-fsm)
-  - [2. Staggered Systolic Draining Engine](#2-staggered-systolic-draining-engine)
-  - [3. The Forward-Backward Pipeline](#3-the-forward-backward-pipeline)
+  - [1. Serial Bias Engine](#1-serial-bias-engine)
+  - [2. Systolic Core](#2-systolic-core)
+  - [3. Post-Processing Pipeline (PPU)](#3-post-processing-pipeline-ppu)
+  - [4. Deskewing Logic](#4-deskewing-logic)
 
 ---
 # Systolic PE Micro-Architecture Detail
@@ -77,29 +78,22 @@ This tricks the `fire` logic into believing the downstream path is always clear,
 In FC mode, the `fc_pe` stops registering and forwarding data. `row_valid_reg` and `col_valid_reg` are forced to 0. This guarantees that `dout_east` and `dout_south` remain entirely static, preventing any combinatorial logic downstream from consuming dynamic switching power.
 
 ---
-# 16x16 Heterogeneous Systolic Array Top Micro-Architecture Detail
+# Systolic Array Architecture
 
-## 1. Heterogeneous PE Placement
-In traditional systolic arrays, computing an FC layer (where $1 \times N$ vector multiplies an $N \times M$ matrix) on a 2D mesh leads to complex data repetition and poor utilization.
-* **Col 0 (`fc_pe`)**: Replaces standard systolic propagation with a combinational `broadcast_feature_i` bus. All 16 PEs in Column 0 multiply different weights against the *same* feature concurrently.
-* **Col 1~15 (`conv_pe`)**: Standard systolic cells. During CONV mode, they receive inputs from the PE to their North and West.
+The `systolic_top` module serves as the computational core of the accelerator. Its architecture is defined by three primary mechanisms:
 
-## 2. Glitch-Free Clock Gating
-Dynamic power is heavily optimized using a custom Integrated Clock Gating (ICG) latch:
-```systemverilog
-assign clk_en = (~fc_mode_i) | drain_en_i[15];
-always_latch begin
-    if (!clk_i) clk_en_latch <= clk_en;
-end
-assign clk_gated_cols = clk_i & clk_en_latch;
-```
-* **Why latch-based?**: The `always_latch` triggered on `!clk_i` perfectly mimics standard ASIC ICG cells, ensuring that the clock enable signal only changes when the clock is low, completely preventing clock glitches.
-* **Wake-up Condition**: The gated clock wakes up either during CONV mode (`~fc_mode_i`) OR if draining is triggered (`drain_en_i[15]`).
-## 3. Network-on-Chip (NoC) Interconnects
-The array is wired using SystemVerilog Interfaces (stream_if):
-* `h_inter`: 16 rows $×$ 17 boundaries (16 PEs + 1 exit). Maps horizontal weight propagation.
-* `v_inter`: 17 boundaries $×$ 16 cols. Maps vertical IFMap propagation.
-This strict valid/ready wrapping ensures that localized stalls (e.g., an output buffer filling up) propagate upstream gracefully, pausing only the affected wavefronts without global data loss
+## 1. Heterogeneous Organization
+To minimize area and power, the array is split:
+- **FC-Capable Column (Col 0):** Contains logic to accept a `broadcast_feature_i`. In Fully-Connected mode, this allows a single feature to be shared across the entire height of the first column, maximizing weight reuse.
+- **CONV-Optimized Columns (Col 1-15):** These PEs lack the broadcast mux logic, reducing the per-PE area footprint.
+
+## 2. Power-Saving Clock Gating
+The design incorporates integrated clock gating (ICG) logic. When `fc_mode_i` is active, columns 1-15 are logically disabled unless a "draining" operation is required. This significantly reduces dynamic power consumption when the array is performing narrow vector operations.
+
+## 3. Dataflow & Draining
+- **Input Flow:** IFMaps enter from the West boundary; Weights enter from the North boundary.
+- **Vertical Draining:** Accumulation results are not shifted out horizontally. Instead, a vertical daisy-chain allows results to be "drained" from the bottom of each column.
+- **Bias Injection:** The same daisy-chain is used to inject serial bias values from the North boundary down through the array.
 
 ---
 # De-skew FIFOs Micro-Architecture Detail
@@ -148,22 +142,19 @@ To pool vertically (2x2), the hardware must remember the previous row.
 ---
 # Compute Subsystem Top Micro-Architecture Detail
 
-## 1. Serial Bias Preloading FSM
-Traditional systolic arrays route a massive 32-bit bus to every column for bias loading, causing severe routing congestion.
-* This module takes a parallel array of 16 biases (`bias_i`).
-* When `preload_i` asserts, it latches the entire array into `bias_shift_reg`.
-* An internal 5-bit counter (`preload_cnt`) counts down from 15 to 0, injecting `bias[15]` through `bias[0]` sequentially into `bias_serial_in`.
-* After exactly 16 cycles, the biases have shifted down the array's vertical daisy-chain, perfectly placing Bias $r$ into Row $r$.
+`compute_top.sv` serves as the primary computational wrapper, orchestrating the data movement between the raw systolic grid and the system-level interfaces.
 
-## 2. Staggered Systolic Draining Engine
-Because the systolic array computes diagonally, Column 0 finishes its computation before Column 1.
-* If we asserted a global `drain_en`, Column 15 would start draining before its final MAC had even fired!
-* The `compute_top` uses a shift register (`drain_en_sys[ARRAY_W-1:0]`) to propagate the user's `drain_en_i` signal.
-* Column $j$ receives its drain enable $j$ cycles after Column 0. This perfectly tracks the diagonal wavefront, safely extracting data as soon as it is mathematically complete.
+## 1. Serial Bias Engine
+This unit converts a parallel 16-entry bias vector into a serial stream for the systolic array's vertical daisy chain. It uses a 5-bit counter to manage the 16-cycle injection window, ensuring precise placement of biases into PE local registers.
 
-## 3. The Forward-Backward Pipeline
-1. **Forward Pass**: Data enters via `din_west` and `din_north` (from L1 Memory) and ripples diagonally through `systolic_top`.
-2. **Backward Pass**: Data exits the bottom of the array via `array_drain_out`.
-3. **Post-Processing**: The 32-bit data immediately enters 16 parallel `post_process` units.
-4. **Alignment**: The quantized 8-bit data enters the `deskew_fifo` to be flattened. The staggered `drain_en_sys` is elegantly repurposed as the `deskew_valid_in` strobe.
-5. **Pooling**: The flattened 1D vector enters `streaming_pool`, emerging as `final_data_o`.
+## 2. Systolic Core
+The core is the `systolic_top` module. It performs the $16 \times 16$ Matrix-Matrix or Vector-Matrix multiplication. It receives staggered inputs and produces staggered outputs.
+
+## 3. Post-Processing Pipeline (PPU)
+Each column output is followed by a PPU instance. This stage performs:
+- **ReLU:** Clamping negative values to zero (if `has_relu_i` is set).
+- **Scaling:** Arithmetic right shift to handle fixed-point precision.
+- **Quantization:** Narrowing the 32-bit accumulator down to the 8-bit system word size.
+
+## 4. Deskewing Logic
+The "systolic skew" is a temporal artifact where data from different columns is offset in time. The `deskew_fifo` uses variable-depth buffers to delay Column 0 by 15 cycles, Column 1 by 14 cycles, etc., resulting in a perfectly aligned 16-word horizontal vector at the output.

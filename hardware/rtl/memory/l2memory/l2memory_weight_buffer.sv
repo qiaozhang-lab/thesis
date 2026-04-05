@@ -1,17 +1,30 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-31 15:24:10
- * @LastEditTime: 2026-04-03 12:40:37
+ * @LastEditTime: 2026-04-05 16:23:47
  * @LastEditors: Qiao Zhang
- * @Description:
+ * @Description: L2 Global Weight Buffer with Ping-Pong Architecture.
+ *
+ * - - -    ARCHITECTURAL DESIGN:   - - -
+ * This module implements a Double-Buffering (Ping-Pong) scheme for weight storage.
+ * It is designed to sustain high compute throughput by allowing the DMA engine
+ * to load the next set of weights into one RAM cluster while the Address
+ * Generation Unit (AGU) streams current weights to the systolic array from
+ * the other cluster.
+ *
+ * - - -    KEY FEATURES:           - - -
+ * 1. Ping-Pong Decoupling: Controlled by `pingpong_sel_i`. When the selector
+ *    is high, DMA targets the Ping RAM while AGU reads from the Pong RAM.
+ * 2. Robust State Handling: Explicit logic handles potential X-state issues
+ *    during simulation to ensure deterministic hardware behavior.
+ * 3. Operand Isolation (Row Masking): The `row_mask_i` is used to gate the
+ *    weight delivery. Rows not required for the current calculation are
+ *    strictly zeroed out to minimize switching activity in the compute core.
+ * 4. Synchronous Read Path: Features a registered output for data, valid,
+ *    and write-enable signals to ensure timing closure at high frequencies.
  * @FilePath: /thesis/hardware/rtl/memory/l2memory/l2memory_weight_buffer.sv
  */
-/**
- * @Author: Qiao Zhang
- * @Description:
- *   L2 Weight Buffer.
- *   - 增加 X 态防抖兜底，严格控制读写互斥。
- */
+
 `timescale 1ns/1ps
 `include "def_basic.sv"
 `include "def_memory.sv"
@@ -20,32 +33,42 @@ module l2memory_weight_buffer (
     input  logic                                clk_i,
     input  logic                                rst_async_n_i,
 
-    input  logic                                pingpong_sel_i,
-    input  logic[L2_WEIGHT_BANK-1:0]           row_mask_i,
+    // -------------------------------------------------------------------------
+    // Control & Masking
+    // -------------------------------------------------------------------------
+    input  logic                                pingpong_sel_i, // 1: DMA->Ping/AGU->Pong, 0: DMA->Pong/AGU->Ping
+    input  logic [L2_WEIGHT_BANK-1:0]           row_mask_i,     // Active row mask for compute-side isolation
 
+    // -------------------------------------------------------------------------
+    // DMA Write Interface (Producer)
+    // -------------------------------------------------------------------------
     input  logic                                dma_wgt_valid_i,
-    input  logic[L2_WEIGHT_AW-1:0]             dma_wgt_addr_i,
-    input  logic signed [BYTE_W-1:0]            dma_wgt_data_i[L2_WEIGHT_BANK],
+    input  logic [L2_WEIGHT_AW-1:0]             dma_wgt_addr_i,
+    input  logic signed [BYTE_W-1:0]            dma_wgt_data_i [L2_WEIGHT_BANK],
 
+    // -------------------------------------------------------------------------
+    // AGU Read Interface (Consumer)
+    // -------------------------------------------------------------------------
     input  logic                                agu_wgt_rd_en_i,
     input  logic [L2_WEIGHT_AW-1:0]             agu_wgt_addr_i,
 
     output logic                                l2_weight_valid_o,
-    output logic[L2_WEIGHT_BANK-1:0]           l2_weight_we_o,
-    output logic signed [BYTE_W-1:0]            l2_weight_data_o[L2_WEIGHT_BANK]
+    output logic [L2_WEIGHT_BANK-1:0]           l2_weight_we_o,  // Mask propagated to L1
+    output logic signed [BYTE_W-1:0]            l2_weight_data_o [L2_WEIGHT_BANK]
 );
 
-    logic signed [BYTE_W-1:0] ping_ram[L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
-    logic signed[BYTE_W-1:0] pong_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
+    // Physical SRAM storage
+    logic signed [BYTE_W-1:0] ping_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
+    logic signed [BYTE_W-1:0] pong_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
 
-    // ====================================================================
-    // B. Write Path Logic: (DMA 加载端)
-    // ====================================================================
+    // -------------------------------------------------------------------------
+    // PART 1: Write Path Logic (DMA Loading)
+    // -------------------------------------------------------------------------
     always_ff @(posedge clk_i) begin : write_logic
         if (dma_wgt_valid_i) begin
             for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
-                // 使用标准 == (可综合)
-                // 仿真逻辑：如果 sel 为 X 或 0，均进入 else 分支写入 pong_ram
+                // Deterministic Ping-Pong selection.
+                // In simulation, if sel is 'X', the 'else' branch defaults to Pong.
                 if (pingpong_sel_i == 1'b1) begin
                     ping_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
                 end else begin
@@ -55,21 +78,27 @@ module l2memory_weight_buffer (
         end
     end : write_logic
 
-    // ====================================================================
-    // C. Read Path Logic: (AGU 计算读取端)
-    // ====================================================================
+    // -------------------------------------------------------------------------
+    // PART 2: Read Path Logic (AGU Compute Streaming)
+    // -------------------------------------------------------------------------
+    // Registered read operation with 1-cycle latency.
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin : read_logic
         if (!rst_async_n_i) begin
             l2_weight_valid_o <= 1'b0;
             l2_weight_we_o    <= '0;
-            for (int b = 0; b < L2_WEIGHT_BANK; b++) l2_weight_data_o[b] <= '0;
+            for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
+                l2_weight_data_o[b] <= '0;
+            end
         end else begin
             l2_weight_valid_o <= agu_wgt_rd_en_i;
+
             if (agu_wgt_rd_en_i) begin
                 l2_weight_we_o <= row_mask_i;
                 for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
+                    // Row-level power isolation
                     if (row_mask_i[b]) begin
-                        // 逻辑需与写路径严格对称：DMA写Ping时，计算读Pong
+                        // Read logic must be perfectly symmetric to the write path:
+                        // If DMA is writing to Ping, AGU must read from Pong.
                         if (pingpong_sel_i == 1'b1)
                             l2_weight_data_o[b] <= pong_ram[b][agu_wgt_addr_i];
                         else

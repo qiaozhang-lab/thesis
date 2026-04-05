@@ -11,10 +11,10 @@
 - [Heterogeneous PE Specification](#heterogeneous-pe-specification)
   - [1. Parameters](#1-parameters-1)
   - [2. Operating Modes](#2-operating-modes)
-- [16x16 Heterogeneous Systolic Array Top Specification](#16x16-heterogeneous-systolic-array-top-specification)
+- [Hardware Specification: `systolic_top.sv`](#hardware-specification-systolic_topsv)
   - [1. Parameters](#1-parameters-2)
-  - [2. Modes of Operation](#2-modes-of-operation)
-  - [3. Preload and Drain Paradigm](#3-preload-and-drain-paradigm)
+  - [2. Control Signals](#2-control-signals)
+  - [3. Physical Boundaries](#3-physical-boundaries)
 - [De-skew FIFOs Specification](#de-skew-fifos-specification)
   - [1. Parameters](#1-parameters-3)
   - [2. Mathematical Delay Model](#2-mathematical-delay-model)
@@ -24,8 +24,9 @@
     - [Post-Processor Modes](#post-processor-modes)
     - [Streaming Pooling Modes](#streaming-pooling-modes)
 - [Compute Subsystem Top Specification](#compute-subsystem-top-specification)
-  - [1. Parameters](#1-parameters-5)
-  - [2. Integrated Processing Pipeline](#2-integrated-processing-pipeline)
+  - [1. Computational Throughput](#1-computational-throughput)
+  - [2. Latency Breakdown](#2-latency-breakdown)
+  - [3. Power Management](#3-power-management)
 
 ---
 # Systolic PE Specification
@@ -68,24 +69,26 @@
   * Forces `dout_east.valid = 0` and `dout_south.valid = 0` to isolate operands.
 
 ---
-# 16x16 Heterogeneous Systolic Array Top Specification
+# Hardware Specification: `systolic_top.sv`
 
 ## 1. Parameters
-| Parameter | Default Value | Description |
+| Parameter | Default | Description |
 | :--- | :--- | :--- |
-| `ARRAY_H` | 16 | Number of rows in the Systolic Array. |
-| `ARRAY_W` | 16 | Number of columns in the Systolic Array. |
-| `INT_W`   | 8  | Bit-width of operands (Activations/Weights). |
-| `ACC_W`   | 32 | Bit-width of the Accumulator and Drain path. |
+| `ARRAY_H` | 16 | Vertical dimension (Number of rows). |
+| `ARRAY_W` | 16 | Horizontal dimension (Number of columns). |
+| `INT_W` | 8 | Input bit-width (IFMap/Weights). |
+| `ACC_W` | 32 | Internal accumulator and draining bit-width. |
 
-## 2. Modes of Operation
-* **CONV Mode (`fc_mode_i = 0`)**: All 256 PEs are active. Data propagates West $\rightarrow$ East (Weights) and North $\rightarrow$ South (IFMaps) in a staggered 2D wavefront.
-* **FC Mode (`fc_mode_i = 1`)**: Only the 16 PEs in Column 0 compute. They receive IFMaps globally via `broadcast_feature_i`. Columns 1–15 are clock-gated.
+## 2. Control Signals
+- `fc_mode_i`: High enables FC features in Col 0 and gates Clocks for Col 1-15.
+- `preload_global_i`: Global trigger to load weights into the PE internal registers.
+- `drain_en_i[15:0]`: Per-column enable signal to initiate result extraction.
 
-## 3. Preload and Drain Paradigm
-The array utilizes a unified 32-bit vertical bus for both preloading and draining:
-* **Preload Phase**: `bias_serial_i` provides a stream of 16 biases. As `preload_global_i` is held high, these biases shift down the array rows. Since `bias_serial_i` broadcasts to all columns simultaneously, Row $i$ across all columns will receive the exact same Bias $i$.
-* **Drain Phase**: `drain_en_i` shifts the computed 32-bit MAC results downwards, eventually exiting the array at `drain_out_o`.
+## 3. Physical Boundaries
+- **West (Input):** `din_west_data_i[16]` - 8-bit inputs with valid/ready handshaking.
+- **North (Input):** `din_north_data_i[16]` - 8-bit weight inputs.
+- **South/East (Pass-through):** Boundary signals for array cascading or debugging.
+- **Drain Out:** `drain_out_o[16]` - 32-bit accumulated results.
 
 ---
 # De-skew FIFOs Specification
@@ -130,18 +133,19 @@ Controlled via per-layer Configuration Registers (CSR):
 ---
 # Compute Subsystem Top Specification
 
-## 1. Parameters
-| Parameter | Default Value | Description |
-| :--- | :--- | :--- |
-| `ARRAY_H` | 16 | Array Height (Number of rows / Input Channels). |
-| `ARRAY_W` | 16 | Array Width (Number of columns / Output Channels). |
-| `INT_W`   | 8  | Bit-width of input operands and final output features. |
-| `ACC_W`   | 32 | Bit-width of the internal accumulators and biases. |
+## 1. Computational Throughput
+- **Peak Performance:** 256 Multiply-Accumulates (MACs) per cycle @ 1GHz.
+- **Precision:** 8-bit Signed Multiplication / 32-bit Accumulation.
+- **Output:** 16 processed 8-bit values per cycle (synchronized).
 
-## 2. Integrated Processing Pipeline
-A data beat entering the `compute_top` undergoes the following sequential transformations:
-1. **Multiply-Accumulate (MAC)**: $W \times I + Bias$ (32-bit internal precision).
-2. **ReLU Activation**: $\max(0, MAC)$ (Configurable via `has_relu_i`).
-3. **Quantization (Scale)**: $ReLU\_Out \gg shift\_num\_i$ (Configurable via `has_scale_i`).
-4. **De-skewing**: $15 - j$ cycle alignment (Realigns the diagonal output into a flat 1D vector).
-5. **Streaming Pooling**: 2x2 Max or Average pooling across temporal rows (Configurable via `pool_en_i` and `pool_type_i`).
+## 2. Latency Breakdown
+| Phase | Cycles | Description |
+| :--- | :--- | :--- |
+| **Preload** | 16 | Serial bias loading. |
+| **Compute** | Variable | Depends on Tiling/Matrix size. |
+| **Drain** | 16 | Vertical shift-out from array. |
+| **Deskew** | 16 | Alignment in the output FIFOs. |
+
+## 3. Power Management
+- Utilizes the internal clock gating of `systolic_top`.
+- PPU logic is gated by the valid signal from the drain path to minimize switching activity in the multipliers/shifters when idle.

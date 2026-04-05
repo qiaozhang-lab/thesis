@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-13 21:15:52
- * @LastEditTime: 2026-03-14 00:34:25
+ * @LastEditTime: 2026-04-05 18:58:21
  * @LastEditors: Qiao Zhang
  * @Description: Testbench for deskew_fifo.sv
  * @FilePath: /thesis/hardware/sim/unit_tests/tb_deskew_fifo.sv
@@ -17,7 +17,7 @@ module tb_deskew_fifo;
     localparam int ARRAY_W    = 16;
     localparam int DATA_W     = 32;
     localparam int CLK_PERIOD = 10;
-    localparam int NUM_WAVES  = 4; // 连续排出 4 行特征图波前
+    localparam int NUM_WAVES  = 4;
 
     logic                        clk;
     logic                        rst_n;
@@ -60,29 +60,23 @@ module tb_deskew_fifo;
     // ====================================================================
     // 4. Stimulus Task (Simulate Skewed Wavefront from Systolic Array)
     // ====================================================================
-    // 这个并发块将完美模拟脉动阵列：第 j 列比第 0 列晚 j 个周期输出
     initial begin
         start_wave = 0;
         for (int j = 0; j < ARRAY_W; j++) begin
-            automatic int col = j; // SV 中必须用 automatic 保护并发块内的循环变量
+            automatic int col = j;
             fork
                 begin
-                    // 等待全局启动信号
                     @(posedge start_wave);
 
-                    // 核心逻辑：注入倾斜延迟 (Skew)
-                    // 第 0 列不延迟，第 1 列晚 1 拍... 第 15 列晚 15 拍
+
                     repeat(col) @(posedge clk);
 
-                    // 连续喷吐 NUM_WAVES 行对齐前的斜向数据
                     for (int w = 0; w < NUM_WAVES; w++) begin
                         din_valid[col] <= 1'b1;
-                        // 数据特征：十位代表是第几波(Wave)，个位代表属于第几列(Col)
                         din_data[col]  <= (w + 1) * 100 + col;
                         @(posedge clk);
                     end
 
-                    // 吐完后拉低
                     din_valid[col] <= 1'b0;
                     din_data[col]  <= '0;
                 end
@@ -103,7 +97,6 @@ module tb_deskew_fifo;
                 $display("[Time %0t] 🌊 Wavefront %0d successfully ALIGNED & FLATTENED!", $time, waves_received);
                 $display("---------------------------------------------------------");
 
-                // 打印出拍平后的一整排数据，你可以肉眼检查是否对齐
                 $write("Aligned Vector:[");
                 for (int j = 0; j < ARRAY_W; j++) begin
                     $write("%0d", dout_data[j]);
@@ -111,7 +104,6 @@ module tb_deskew_fifo;
                 end
                 $write("]\n");
 
-                // 自动比对检查 (Self-Checking Logic)
                 for (int j = 0; j < ARRAY_W; j++) begin
                     automatic int expected_val = waves_received * 100 + j;
                     if (dout_data[j] !== expected_val) begin
@@ -151,7 +143,6 @@ module tb_deskew_fifo;
         $display("[System] Reset Released. Injecting Skewed Wavefronts...\n");
         #(CLK_PERIOD);
 
-        // 触发多线程波前生成器
         start_wave = 1;
     end
 

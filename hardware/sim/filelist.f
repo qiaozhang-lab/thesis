@@ -1,6 +1,8 @@
 +incdir+../rtl/include
-../rtl/include/def.sv
+../rtl/include/def_basic.sv
 ../rtl/include/def_compute.sv
+../rtl/include/def_memory.sv
+../rtl/include/def_csu.sv
 ../rtl/compute/pe/multiplication/booth_encoder.sv
 ../rtl/compute/pe/multiplication/full_adder.sv
 ../rtl/compute/pe/multiplication/wallace_tree.sv
@@ -24,7 +26,7 @@
 ../rtl/memory/l2memory/l2memory_ifmap_buffer.sv
 ../rtl/memory/l2memory/l2memory_ofmap_buffer.sv
 ../rtl/memory/memory_top.sv
-../rtl/csu/ctrl/csu_l1_sync_ctrl.sv
+../rtl/csu/ctrl/csu_main_fsm.sv
 ../rtl/csu/ctrl/csu_regfile.sv
 ../rtl/csu/agu_l2/csu_agu_bias.sv
 ../rtl/csu/agu_l2/csu_agu_weight.sv
@@ -43,10 +45,8 @@
 ../sim/unit_tests/tb_fc_pe.sv
 ../sim/unit_tests/tb_systolic_top.sv
 ../sim/unit_tests/tb_deskew_fifo.sv
-../sim/unit_tests/tb_streaming_pool.sv
 ../sim/tb_compute_top.sv
 ../sim/unit_tests/tb_l1memory_bias_buffer.sv
 ../sim/unit_tests/tb_l1memory_weight_buffer.sv
 ../sim/unit_tests/tb_l1memory_ifmap_buffer.sv
-../sim/unit_tests/tb_csu_l1_sync_ctrl.sv
 ../sim/tb_core_top.sv

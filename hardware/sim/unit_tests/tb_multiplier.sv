@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-08 19:06:04
- * @LastEditTime: 2026-03-10 21:38:44
+ * @LastEditTime: 2026-04-05 18:59:20
  * @LastEditors: Qiao Zhang
  * @Description: Testbench for multiplier.sv
  * @FilePath: /thesis/hardware/sim/unit_tests/tb_multiplier.sv
@@ -61,7 +61,7 @@ module tb_multiplier;
                 $display("dut          = %0d", product_o);
                 $display("=======================================\n");
 
-                $fatal(1, "Test Failed!"); // 遇到错误立刻停止仿真
+                $fatal(1, "Test Failed!");
             end
         end
 

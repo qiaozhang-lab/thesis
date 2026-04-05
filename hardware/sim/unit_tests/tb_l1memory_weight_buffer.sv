@@ -1,19 +1,8 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-24 21:27:51
- * @LastEditTime: 2026-03-24 21:55:37
+ * @LastEditTime: 2026-04-05 18:59:11
  * @LastEditors: Qiao Zhang
- * @Description: Self-Checking Testbench for L1 Weight Buffer & Skew Engine.
- *               [x] Test 1: Almost_Full & Empty Status Logic.
- *               [x] Test 2: FC Mode (Flat Output, 1-cycle latency).
- *               [x] Test 3: CONV Mode (Diagonal Wavefront Skewing).
- *               [x] Test 4: Operand Isolation (Output Masking).
- * @FilePath: /thesis/hardware/sim/unit_tests/tb_l1memory_weight_buffer.sv
- */
-
-/**
- * @Author: Qiao Zhang
- * @Date: 2026-03-24
  * @Description: Self-Checking Testbench for L1 Weight Buffer & Skew Engine.
  *               - Test 1: Almost_Full and Empty Status Logic.
  *               - Test 2: FC Mode (Flat Output, 1-cycle latency).

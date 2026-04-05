@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-23 22:59:23
- * @LastEditTime: 2026-03-23 23:08:00
+ * @LastEditTime: 2026-04-05 18:58:47
  * @LastEditors: Qiao Zhang
  * @Description: Testbench for l1memory_bias_buffer.
  *               Tests FWFT behavior, unified pointer synchronization,
@@ -87,7 +87,6 @@ module tb_l1memory_bias_buffer;
 
         // 3. Perform the check
         for (int i = 0; i < BANK_NUM_H; i++) begin
-            // 核心修复：只有写的时候允许了(w_mask)，并且读的时候也允许了(r_mask)，才会有有效值！
             expected_val = (w_mask[i] & r_mask[i]) ? (expected_seed + i) : 32'd0;
             if (l1_bias_data[i] !== expected_val) begin
                 $error("    [Mismatch] Ch %0d | Exp: %0d, Got: %0d", i, expected_val, l1_bias_data[i]);

@@ -124,7 +124,7 @@ def run_simulation():
     # 保存所有中间结果用于 Debug
     save_debug_tensor("0_mac_only", mac_only)
     save_debug_tensor("1_after_bias", after_bias)
-    save_debug_tensor("2_after_relu", after_relu)      # ✅ 现在添加了 ReLU 输出
+    save_debug_tensor("2_after_relu", after_relu)
     save_debug_tensor("3_after_quant_int8", after_quant)
 
     # --- [Stage 4: Max Pooling] ---

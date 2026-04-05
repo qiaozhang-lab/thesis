@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-26 19:35:03
- * @LastEditTime: 2026-04-02 19:18:50
+ * @LastEditTime: 2026-04-05 16:59:06
  * @LastEditors: Qiao Zhang
  * @Description: Barrier-Aware IFMap Address Generation Unit (AGU).
  *
@@ -33,81 +33,84 @@ module csu_agu_ifmap (
     input  logic                        clk_i,
     input  logic                        rst_async_n_i,
 
-    // ====================================================================
-    // 1. Task Configuration (From Shadow Registers / RegFile)
-    // ====================================================================
-    input  logic                        start_pulse_i,      // Global task trigger
-    input  logic [L2_IFMAP_AW-1:0]      ifmap_base_addr_i,  // Starting L2 address for this Tile
-    input  logic [WORD_W-1:0]           fc_len_i,           // full connect fetch length
-    input  logic                        fc_mode_i,          // fc mode/ conv mode
-    input  logic [BYTE_W-1:0]           k_h_i,              // Rows to fetch per IC (usually Kernel Height)
-    input  logic [HALFWORD_W-1:0]       ic_num_i,           // Total input channels to process
-    input  logic                        is_multi_ic_i,      // 1: 3D Convolution; 0: 2D Convolution/FC
+    // -------------------------------------------------------------------------
+    // 1. Task Configuration (Shadow Registers)
+    // -------------------------------------------------------------------------
+    input  logic                        start_pulse_i,     // Global trigger to start the tile fetch
+    input  logic [L2_IFMAP_AW-1:0]      ifmap_base_addr_i, // Base address in L2 SRAM
+    input  logic [WORD_W-1:0]           fc_len_i,          // Data length for Fully Connected mode
+    input  logic                        fc_mode_i,         // 1: FC Mode, 0: CONV Mode
+    input  logic [BYTE_W-1:0]           k_h_i,             // Kernel Height (rows per window)
+    input  logic [HALFWORD_W-1:0]       ic_num_i,          // Number of Input Channels (IC)
+    input  logic                        is_multi_ic_i,     // 1: 3D Conv (Barrier enabled), 0: 2D Conv/FC
 
-    // ====================================================================
-    // 2. Synchronization & Flow Control (Handshake with Top FSM)
-    // ====================================================================
-    // Backpressure from L1 IFMap FIFO: Prevents L2-to-L1 overruns
-    input  logic                        l1_ifmap_full_i,
-    // Barrier Release: Top FSM signal to advance to the next Input Channel
-    input  logic                        ctrl_switch_pulse_i,
+    // -------------------------------------------------------------------------
+    // 2. Synchronization & Flow Control
+    // -------------------------------------------------------------------------
+    input  logic                        l1_ifmap_almost_full_i, // Backpressure from L1 FIFO
+    input  logic                        ctrl_switch_pulse_i,    // Release signal for IC barrier
+    output logic                        agu_switch_ready_o,     // AGU is stalled at IC barrier
+    output logic                        ic_fetch_done_o,        // Pulse: Current IC window finished
+    output logic                        agu_ifmap_done_o,       // Pulse: Entire tile fetch finished
+    input  logic [HALFWORD_W-1:0]       compute_cnt_i,          // Current compute iteration index
 
-    // Status: AGU has reached the IC barrier and is ready for the next phase
-    output logic                        agu_switch_ready_o,
-    // Pulse: Current IC window fetching is complete
-    output logic                        ic_fetch_done_o,
-    // Pulse: All data for the entire Tile has been successfully fetched
-    output logic                        agu_ifmap_done_o,
-
-    // ====================================================================
-    // 3. Producer Interface (L2 IOMap Buffer Request)
-    // ====================================================================
+    // -------------------------------------------------------------------------
+    // 3. L2 Interface (Source)
+    // -------------------------------------------------------------------------
     output logic                        l2_ifmap_rd_en_o,
-    output logic [L2_IFMAP_AW-1:0]      l2_ifmap_addr_o,
-
-    input  logic [HALFWORD_W-1:0]       compute_cnt_i
+    output logic [L2_IFMAP_AW-1:0]      l2_ifmap_addr_o
 );
 
     // FSM State Definition
     typedef enum logic [1:0] {
-        IDLE        = 2'd0, // Waiting for start_pulse
-        FETCH_WIN   = 2'd1, // Actively streaming rows for the current IC
-        WAIT_SWITCH = 2'd2  // Barrier: Waiting for Top FSM to synchronize IC switch
+        ST_IDLE        = 2'd0, // Awaiting start_pulse
+        ST_FETCH_WIN   = 2'd1, // Streaming rows for the current window/IC
+        ST_WAIT_SWITCH = 2'd2  // Barrier: Waiting for IC synchronization
     } agu_state_t;
 
     agu_state_t              state_q, state_d;
 
-    logic [WORD_W-1:0]       win_cnt;      // Counter for rows fetched within current IC
-    logic [WORD_W-1:0]       target_len;   // heterogeneous(fc/conv) mode target fetch length
-    logic [HALFWORD_W-1:0]   ic_cnt;       // Counter for total ICs processed
-    logic [L2_IFMAP_AW-1:0]  current_addr; // Incremental L2 memory pointer
-    logic [L2_IFMAP_AW-1:0]  start_addr;   // Dynamic start address
+    // Internal Counters and Address Tracking
+    logic [WORD_W-1:0]       win_cnt;      // Rows fetched within the current window/IC
+    logic [WORD_W-1:0]       target_len;   // Total rows to fetch in current state
+    logic [HALFWORD_W-1:0]   ic_cnt;       // Count of completed Input Channels
+    logic [L2_IFMAP_AW-1:0]  current_addr; // Active L2 read pointer
+    logic [L2_IFMAP_AW-1:0]  start_addr;   // Dynamic start address for the current task
 
-    always_comb begin
+    // -------------------------------------------------------------------------
+    // Addressing & Length Calculation
+    // -------------------------------------------------------------------------
+    always_comb begin : calc_fetch_params
         if (fc_mode_i) begin
+            // Fully Connected: Stream entire buffer linearly
             target_len = fc_len_i;
             start_addr = ifmap_base_addr_i;
         end else if (is_multi_ic_i) begin
+            // 3D Convolution: Fetch one kernel height per channel
             target_len = WORD_W'(k_h_i);
             start_addr = ifmap_base_addr_i;
         end else begin
+            // 2D Convolution (Single-IC Backtracking)
             if (compute_cnt_i == 0) begin
+                // First window: Fetch full kernel height
                 target_len = WORD_W'(k_h_i);
                 start_addr = ifmap_base_addr_i;
             end else begin
-                // Backtracking 触发
+                // Subsequent windows: Only fetch 1 new row to slide the window
                 target_len = 1;
-                start_addr = ifmap_base_addr_i + L2_IFMAP_AW'(k_h_i) + L2_IFMAP_AW'(compute_cnt_i) - L2_IFMAP_AW'(1);
+                // Calculate next row address: base + height + offset - 1
+                start_addr = ifmap_base_addr_i + L2_IFMAP_AW'(k_h_i) +
+                             L2_IFMAP_AW'(compute_cnt_i) - L2_IFMAP_AW'(1);
             end
         end
     end
 
-    // --------------------------------------------------------------------
-    // Data Path - Sequential Logic
-    // --------------------------------------------------------------------
-    always_ff @(posedge clk_i or negedge rst_async_n_i) begin
+    // -------------------------------------------------------------------------
+    // Sequential Control Logic
+    // -------------------------------------------------------------------------
+    always_ff @(posedge clk_i or negedge rst_async_n_i) begin : seq_logic
         if (!rst_async_n_i) begin
-            state_q      <= IDLE;
+            state_q      <= ST_IDLE;
             win_cnt      <= '0;
             ic_cnt       <= '0;
             current_addr <= '0;
@@ -115,31 +118,31 @@ module csu_agu_ifmap (
             state_q <= state_d;
 
             if (start_pulse_i) begin
-                // Atomic initialization of memory pointer and counters
+                // Atomic initialization of task counters
                 current_addr <= start_addr;
                 win_cnt      <= '0;
                 ic_cnt       <= '0;
             end else begin
-                // Increment address and local row counter on successful L2 read
+                // Advance address and counter on successful read enable
                 if (l2_ifmap_rd_en_o) begin
                     current_addr <= current_addr + 1'b1;
                     win_cnt      <= win_cnt + 1'b1;
                 end
 
-                // Reset row counter and increment channel counter on barrier release
-                if (state_q == WAIT_SWITCH && ctrl_switch_pulse_i) begin
+                // Handle IC Barrier Release
+                if (state_q == ST_WAIT_SWITCH && ctrl_switch_pulse_i) begin
                     win_cnt <= '0;
                     ic_cnt  <= ic_cnt + 1'b1;
+                    // Note: current_addr is preserved for the next IC start
                 end
             end
         end
     end
 
-    // --------------------------------------------------------------------
-    // Control Path - Combinational Logic
-    // --------------------------------------------------------------------
-    always_comb begin
-        // Default assignments to prevent inferred latches
+    // -------------------------------------------------------------------------
+    // FSM Control Logic
+    // -------------------------------------------------------------------------
+    always_comb begin : fsm_comb
         state_d            = state_q;
         l2_ifmap_rd_en_o   = 1'b0;
         agu_switch_ready_o = 1'b0;
@@ -147,46 +150,46 @@ module csu_agu_ifmap (
         ic_fetch_done_o    = 1'b0;
 
         case (state_q)
-            IDLE: begin
-                if (start_pulse_i) state_d = FETCH_WIN;
+            ST_IDLE: begin
+                if (start_pulse_i) state_d = ST_FETCH_WIN;
             end
 
-            FETCH_WIN: begin
-                // Flow Control: Issue L2 read only if L1 Buffer can accept data
-                if (!l1_ifmap_full_i) begin
+            ST_FETCH_WIN: begin
+                // Flow Control: Issue read only if L1 is not full
+                if (!l1_ifmap_almost_full_i) begin
                     l2_ifmap_rd_en_o = 1'b1;
                 end
 
-                // Boundary Condition: Check if the current IC window is complete
-                if ((win_cnt == target_len - 1'b1) && !l1_ifmap_full_i) begin
-                    ic_fetch_done_o = 1'b1; // Signal end of current IC
+                // Window Completion Logic
+                if ((win_cnt == target_len - 1'b1) && !l1_ifmap_almost_full_i) begin
+                    ic_fetch_done_o = 1'b1;
 
-                    // Final Task Completion Check
+                    // Check for total tile completion
                     if (!is_multi_ic_i || (ic_cnt == ic_num_i - 1'b1)) begin
                         agu_ifmap_done_o = 1'b1;
-                        state_d          = IDLE;
+                        state_d          = ST_IDLE;
                     end else begin
-                        // Hit IC barrier, wait for Top FSM synchronization
-                        state_d = WAIT_SWITCH;
+                        // Hit IC barrier, synchronize with Top FSM
+                        state_d = ST_WAIT_SWITCH;
                     end
                 end
             end
 
-            WAIT_SWITCH: begin
-                // Signal to Top FSM that AGU is stalled at the IC boundary
+            ST_WAIT_SWITCH: begin
+                // Signal stall status to the Top FSM
                 agu_switch_ready_o = 1'b1;
 
-                // Transition back to FETCH once Top FSM pulses the release signal
+                // Resume fetching upon barrier release
                 if (ctrl_switch_pulse_i) begin
-                    state_d = FETCH_WIN;
+                    state_d = ST_FETCH_WIN;
                 end
             end
 
-            default: state_d = IDLE;
+            default: state_d = ST_IDLE;
         endcase
     end
 
-    // Continuous L2 Address Mapping
+    // Output L2 Address
     assign l2_ifmap_addr_o = current_addr;
 
 endmodule : csu_agu_ifmap

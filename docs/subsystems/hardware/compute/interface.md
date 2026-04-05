@@ -24,10 +24,8 @@
   - [1. Post Processor (`post_process.sv`)](#1-post-processor-post_processsv)
   - [2. Streaming Pooling (`streaming_pool.sv`)](#2-streaming-pooling-streaming_poolsv)
 - [Compute Subsystem Top Port Interface Details](#compute-subsystem-top-port-interface-details)
-  - [1. Global \& Configuration Interface (CSR)](#1-global--configuration-interface-csr)
-  - [2. Execution Triggers](#2-execution-triggers)
-  - [3. L1 Data Streams (Input)](#3-l1-data-streams-input)
-  - [4. L2 Data Streams (Output)](#4-l2-data-streams-output)
+  - [1. Global Control \& Configuration](#1-global-control--configuration)
+  - [2. Data \& Boundary Interfaces](#2-data--boundary-interfaces)
 
 ---
 # Systolic PE Port Interface Details
@@ -153,37 +151,23 @@
 ---
 # Compute Subsystem Top Port Interface Details
 
-## 1. Global & Configuration Interface (CSR)
+## 1. Global Control & Configuration
 | Port Name | Dir | Width | Description |
 | :--- | :--- | :--- | :--- |
-| `clk_i` / `rst_async_n_i`| IN | 1 | Clock and asynchronous active-low reset. |
-| `fc_mode_i` | IN | 1 | `1` = Enable FC Mode (Clock gates Cols 1-15). |
-| `broadcast_feature_i` | IN | `INT_W` | Shared IFMap bus for Column 0 in FC mode. |
-| `has_relu_i`| IN | 1 | Enable hardware ReLU. |
-| `has_scale_i`| IN | 1 | Enable hardware Quantization (Right Shift). |
-| `shift_num_i`| IN | `INT_W` | Number of bits to shift during quantization. |
-| `pool_en_i` | IN | 1 | Enable 2x2 Streaming Pooling. |
-| `pool_type_i`| IN | 1 | `0` = Max Pool, `1` = Avg Pool. |
+| `clk_i` / `rst_async_n_i`| IN | 1 | System clock and asynchronous active-low reset. |
+| `fc_mode_i` | IN | 1 | `1` = Fully-Connected mode, `0` = Convolution mode. |
+| `broadcast_feature_i` | IN | `INT_W` | Shared feature broadcast bus for FC mode (mapped to Col 0). |
+| `has_relu_i` | IN | 1 | Enable ReLU activation function in the PPU. |
+| `has_scale_i` | IN | 1 | Enable scaling/quantization logic in the PPU. |
+| `shift_num_i` | IN | `INT_W` | Arithmetic right-shift amount for fixed-point scaling. |
+| `drain_en_i` | IN | 1 | Master trigger to initiate the staggered systolic draining sequence. |
+| `preload_i` | IN | 1 | Master trigger to initiate serial bias preloading from `bias_i`. |
 
-## 2. Execution Triggers
+## 2. Data & Boundary Interfaces
 | Port Name | Dir | Width | Description |
 | :--- | :--- | :--- | :--- |
-| `preload_i` | IN | 1 | Single-cycle trigger to start the 16-cycle Bias FSM. |
-| `bias_i` | IN | `16 * ACC_W` | Dense array of 16 biases from L1 Bias Buffer. |
-| `drain_en_i`| IN | 1 | Single global trigger to start the staggered result drain. |
-
-## 3. L1 Data Streams (Input)
-| Port Name | Dir | Width | Description |
-| :--- | :--- | :--- | :--- |
-| `din_west_valid_i` | IN | `16` | Skewed Weight vectors input valid from L1 Weight Buffer. |
-| `din_west_data_i*` | INT | `16 * INT_W` | Skewed Weight vectors input data from L1 Weight Buffer. |
-| `din_west_ready_o*` | OUT | `16` |  `compute_top` has prepared ready to receive L1 Weight Buffer.|
-| `din_north_valid_i`| IN | `16` | Skewed IFMap vectors input valid from L1 IFMap Buffer. |
-| `din_north_data_i`| IN | `16 * INT_W` | Skewed IFMap vectors input data from L1 IFMap Buffer. |
-| `din_north_*`| OUT | `16 * INT_W` | `compute_top` has prepared ready to receive L1 IFMap Buffer.|
-
-## 4. L2 Data Streams (Output)
-| Port Name | Dir | Width | Description |
-| :--- | :--- | :--- | :--- |
-| `final_valid_o` | OUT| 1 | Global valid strobe for the flattened, processed OFMap vector. |
-| `final_data_o` | OUT| `16 * INT_W` | Final 8-bit OFMap ready for L2 SRAM writeback. |
+| `bias_i` | IN | `ACC_W` [16]| Parallel input vector of 32-bit biases (to be serialized). |
+| `din_west` | SLAVE | `INT_W` [16]| 8-bit IFMap/Feature streams (Ready/Valid handshaked). |
+| `din_north` | SLAVE | `INT_W` [16]| 8-bit Weight streams (Ready/Valid handshaked). |
+| `final_valid_o` | OUT | 1 | Global valid signal indicating a synchronized output vector. |
+| `final_data_o` | OUT | `INT_W` [16]| Deskewed and processed 8-bit output result vector. |

@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-23 19:25:21
- * @LastEditTime: 2026-03-31 14:37:32
+ * @LastEditTime: 2026-04-04 23:25:51
  * @LastEditors: Qiao Zhang
  * @Description: L1 Bias Buffer (Masked Prefetch Vector FIFO).
  *               - Implements a First-Word Fall-Through (FWFT) FIFO to provide zero-latency data for the Compute Top.
@@ -12,6 +12,7 @@
  */
 
 `timescale 1ns/1ps
+`include "def_basic.sv"
 `include "def_memory.sv"
 
 module l1memory_bias_buffer (
@@ -26,7 +27,7 @@ module l1memory_bias_buffer (
     // Per-channel write mask (16-bit)
     input  logic [L1_BIAS_WIDTH-1:0]      l2_bias_we_i,
     // Dense bias vector input (16 x 32-bit)
-    input  logic signed [ACC_W-1:0]       l2_bias_data_i [L1_BIAS_WIDTH],
+    input  logic signed [WORD_W-1:0]      l2_bias_data_i [L1_BIAS_WIDTH],
 
     // FIFO Status Flags for CSU Flow Control
     output logic                          l1_bias_full_o,
@@ -41,11 +42,11 @@ module l1memory_bias_buffer (
     input  logic [L1_BIAS_WIDTH-1:0]      preload_mask_i,
 
     // Bias vector output to the Systolic Array
-    output logic signed [ACC_W-1:0]       l1_bias_data_o [L1_BIAS_WIDTH]
+    output logic signed [WORD_W-1:0]      l1_bias_data_o [L1_BIAS_WIDTH]
 );
 
     // Physical Memory: 16-deep FIFO, each entry is a 16-channel vector
-    logic signed [ACC_W-1:0] mem [L1_BIAS_DEPTH][L1_BIAS_WIDTH];
+    logic signed [WORD_W-1:0] mem [L1_BIAS_DEPTH][L1_BIAS_WIDTH];
 
     // Unified pointers with wrap-around bit for status detection
     logic [L1_BIAS_AW:0] wr_ptr;

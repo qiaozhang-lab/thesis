@@ -1,11 +1,13 @@
 /**
  * @Author: Qiao Zhang
+ * @Date: 2026-03-27 16:29:02
+ * @LastEditTime: 2026-04-05 00:55:54
+ * @LastEditors: Qiao Zhang
  * @Description: Standard Processing Element for the systolic array.
  *               Features integrated MAC and handshake stream propagation.
  *               Reuses the vertical daisy-chain draining port for 0-routing-overhead serial Bias preloading.
  * @FilePath: /thesis/hardware/rtl/compute/pe/pe/conv_pe.sv
  */
-
 
 `timescale 1ns/1ps
 `include "def_compute.sv"
@@ -30,7 +32,7 @@ module conv_pe #(
 
     logic signed [ACC_W-1:0]   acc_val;
     logic signed [INT_W-1:0]   row_data;
-    logic signed[INT_W-1:0]   col_data;
+    logic signed [INT_W-1:0]   col_data;
     logic                      row_valid_reg;
     logic                      col_valid_reg;
 

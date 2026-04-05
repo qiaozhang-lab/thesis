@@ -1,16 +1,10 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-08 22:14:48
- * @LastEditTime: 2026-03-10 21:45:26
+ * @LastEditTime: 2026-04-05 18:57:12
  * @LastEditors: Qiao Zhang
- * @Description:
- * @FilePath: /thesis/hardware/sim/unit_tests/tb_pe.sv
- */
-
-/**
- * @Author: Qiao Zhang
- * @Date: 2026-03-08
  * @Description: Automated Self-checking Testbench for Integrated Systolic PE
+ * @FilePath: /thesis/hardware/sim/unit_tests/tb_conv_pe.sv
  */
 
 `timescale 1ns/1ps
@@ -66,23 +60,22 @@ module tb_conv_pe;
     end
 
     // =========================================================
-    // 3. Reference Model & Scoreboard (自动检查逻辑)
+    // 3. Reference Model & Scoreboard
     // =========================================================
     logic signed [ACC_W-1:0] expected_acc;
 
-    // 队列 Scoreboard：用于追踪流经流水线的数据
+
     logic signed [DATA_W-1:0] q_east_expected [$];
     logic signed [DATA_W-1:0] q_south_expected [$];
 
-    // 监测输入握手
+
     wire west_handshake  = din_west.valid  && din_west.ready;
     wire north_handshake = din_north.valid && din_north.ready;
 
-    // 监测输出握手
+
     wire east_handshake  = dout_east.valid  && dout_east.ready;
     wire south_handshake = dout_south.valid && dout_south.ready;
 
-    // 更新影子累加器和输入队列
     always_ff @(posedge clk_i) begin
         if (!rst_async_n_i) begin
             expected_acc <= '0;
@@ -102,19 +95,18 @@ module tb_conv_pe;
         end
     end
 
-    // 检查结果和输出队列
-    always_ff @(negedge clk_i) begin // 在下降沿检查，避开竞争冒险
+    always_ff @(negedge clk_i) begin
         if (rst_async_n_i && !preload_i) begin
-            // 检查累加器
+
             if (result_o !== expected_acc) begin
                 $display("\n[MAC ERROR] Expected ACC = %0d, Got = %0d", expected_acc, result_o);
                 $fatal(1);
             end
 
-            // 检查向东 (East) 输出的数据
+
             if (east_handshake) begin
-                logic signed[DATA_W-1:0] exp_data;        // 【修复】1. 先声明变量
-                exp_data = q_east_expected.pop_front();   // 【修复】2. 每次进入分支时动态赋值
+                logic signed[DATA_W-1:0] exp_data;
+                exp_data = q_east_expected.pop_front();
 
                 if (dout_east.data !== exp_data) begin
                     $display("\n[EAST DATA ERROR] Expected = %0d, Got = %0d", exp_data, dout_east.data);
@@ -122,10 +114,10 @@ module tb_conv_pe;
                 end
             end
 
-            // 检查向南 (South) 输出的数据
+
             if (south_handshake) begin
-                logic signed [DATA_W-1:0] exp_data;       // 【修复】1. 先声明变量
-                exp_data = q_south_expected.pop_front();  // 【修复】2. 每次进入分支时动态赋值
+                logic signed [DATA_W-1:0] exp_data;
+                exp_data = q_south_expected.pop_front();
 
                 if (dout_south.data !== exp_data) begin
                     $display("\n[SOUTH DATA ERROR] Expected = %0d, Got = %0d", exp_data, dout_south.data);
@@ -139,7 +131,6 @@ module tb_conv_pe;
     // 4. Test Sequences & Drivers
     // =========================================================
 
-    // 随机流量生成器 Task
     task automatic run_random_traffic(int num_trans);
         int tx_west_cnt = 0, tx_north_cnt = 0;
         int rx_east_cnt = 0, rx_south_cnt = 0;
@@ -147,11 +138,11 @@ module tb_conv_pe;
         $display("Sending %0d transactions with random stalls & mismatch...", num_trans);
 
         fork
-            // [Thread 1] 发送 West 数据 (带随机停顿)
+
             begin
                 while(tx_west_cnt < num_trans) begin
                     @(negedge clk_i);
-                    din_west.valid = ($urandom_range(0, 100) < 70); // 70% 概率有效
+                    din_west.valid = ($urandom_range(0, 100) < 70);
                     if (din_west.valid) din_west.data = $urandom;
                     @(posedge clk_i);
                     if (din_west.valid && din_west.ready) tx_west_cnt++;
@@ -159,11 +150,10 @@ module tb_conv_pe;
                 @(negedge clk_i) din_west.valid = 0;
             end
 
-            // [Thread 2] 发送 North 数据 (与 West 频率不同，测试 Join 机制)
             begin
                 while(tx_north_cnt < num_trans) begin
                     @(negedge clk_i);
-                    din_north.valid = ($urandom_range(0, 100) < 40); // 只有 40% 概率有效
+                    din_north.valid = ($urandom_range(0, 100) < 40);
                     if (din_north.valid) din_north.data = $urandom;
                     @(posedge clk_i);
                     if (din_north.valid && din_north.ready) tx_north_cnt++;
@@ -171,22 +161,21 @@ module tb_conv_pe;
                 @(negedge clk_i) din_north.valid = 0;
             end
 
-            // [Thread 3] 接收 East 数据 (测试下游随机反压 Backpressure)
             begin
                 while(rx_east_cnt < num_trans) begin
                     @(negedge clk_i);
-                    dout_east.ready = ($urandom_range(0, 100) < 80); // 80% 时间 ready
+                    dout_east.ready = ($urandom_range(0, 100) < 80);
                     @(posedge clk_i);
                     if (dout_east.valid && dout_east.ready) rx_east_cnt++;
                 end
                 @(negedge clk_i) dout_east.ready = 1;
             end
 
-            // [Thread 4] 接收 South 数据 (测试下游重度反压)
+
             begin
                 while(rx_south_cnt < num_trans) begin
                     @(negedge clk_i);
-                    dout_south.ready = ($urandom_range(0, 100) < 50); // 50% 时间 ready，极度拥堵
+                    dout_south.ready = ($urandom_range(0, 100) < 50);
                     @(posedge clk_i);
                     if (dout_south.valid && dout_south.ready) rx_south_cnt++;
                 end
@@ -230,7 +219,6 @@ module tb_conv_pe;
 
         // --- TEST CASE 2: Basic Synchronous Stream Test ---
         $display("\n[TEST 2] Running Basic Synchronous Handshake...");
-        // 跑 10 拍完全对齐、无拥堵的数据流
         for(int i=0; i<10; i++) begin
             @(negedge clk_i);
             din_west.valid  = 1; din_west.data  = i;
@@ -245,10 +233,8 @@ module tb_conv_pe;
 
         // --- TEST CASE 3: Stress Test (Asynchronous + Backpressure) ---
         $display("\n[TEST 3] Running Random Stress Test...");
-        // 此项测试会触发错位输入、下游阻塞，如果你的 PE 有 Bug，这一关绝对过不去。
         run_random_traffic(5000);
 
-        // 检查队列是否排空（有无死锁滞留）
         if (q_east_expected.size() != 0 || q_south_expected.size() != 0) begin
             $fatal(1, "\n[ERROR] Packets lost or stalled in pipeline!");
         end
