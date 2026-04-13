@@ -18,6 +18,7 @@
 ../rtl/compute/post_process/post_process.sv
 ../rtl/compute/compute_top/systolic_top.sv
 ../rtl/compute/compute_top/compute_top.sv
+../rtl/memory/sram_model/sram_1w1r.sv
 ../rtl/memory/l1memory/l1memory_bias_buffer.sv
 ../rtl/memory/l1memory/l1memory_weight_buffer.sv
 ../rtl/memory/l1memory/l1memory_ifmap_buffer.sv

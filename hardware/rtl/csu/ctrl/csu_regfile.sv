@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-26 19:34:01
- * @LastEditTime: 2026-04-02 19:32:08
+ * @LastEditTime: 2026-04-13 01:07:01
  * @LastEditors: Qiao Zhang
  * @Description: CSU Central Register File with Shadow-Bank Architecture.
  *
@@ -36,7 +36,6 @@ module csu_regfile (
     // 1. CPU Bus Interface (System Access Port)
     // ====================================================================
     input  logic                        cpu_we_i,
-    // [Fix]: Increased to 7 bits to support addresses up to 0x54 (84 decimal)
     input  logic [6:0]                  cpu_addr_i,
     input  logic [31:0]                 cpu_wdata_i,
     output logic [31:0]                 cpu_rdata_o,

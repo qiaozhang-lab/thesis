@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-31 15:24:10
- * @LastEditTime: 2026-04-05 16:23:47
+ * @LastEditTime: 2026-04-13 11:45:35
  * @LastEditors: Qiao Zhang
  * @Description: L2 Global Weight Buffer with Ping-Pong Architecture.
  *
@@ -57,31 +57,56 @@ module l2memory_weight_buffer (
     output logic signed [BYTE_W-1:0]            l2_weight_data_o [L2_WEIGHT_BANK]
 );
 
-    // Physical SRAM storage
-    logic signed [BYTE_W-1:0] ping_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
-    logic signed [BYTE_W-1:0] pong_ram [L2_WEIGHT_BANK][L2_WEIGHT_DEPTH];
+    // -------------------------------------------------------------------------
+    // SRAM Wire Connections
+    // -------------------------------------------------------------------------
+    logic [L2_WEIGHT_BANK-1:0]  ping_we, pong_we;
+    logic signed [BYTE_W-1:0]   ping_dout [L2_WEIGHT_BANK];
+    logic signed [BYTE_W-1:0]   pong_dout [L2_WEIGHT_BANK];
 
     // -------------------------------------------------------------------------
     // PART 1: Write Path Logic (DMA Loading)
     // -------------------------------------------------------------------------
-    always_ff @(posedge clk_i) begin : write_logic
-        if (dma_wgt_valid_i) begin
-            for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
-                // Deterministic Ping-Pong selection.
-                // In simulation, if sel is 'X', the 'else' branch defaults to Pong.
-                if (pingpong_sel_i == 1'b1) begin
-                    ping_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
-                end else begin
-                    pong_ram[b][dma_wgt_addr_i] <= dma_wgt_data_i[b];
-                end
-            end
+    always_comb begin : write_enable_logic
+        for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
+            ping_we[b] = dma_wgt_valid_i && (pingpong_sel_i == 1'b1);
+            // Default to Pong in case of X or 0 (matches original simulation behavior)
+            pong_we[b] = dma_wgt_valid_i && (pingpong_sel_i != 1'b1);
         end
-    end : write_logic
+    end
+
+    // -------------------------------------------------------------------------
+    // Memory Instances
+    // -------------------------------------------------------------------------
+    generate
+        for (genvar b = 0; b < L2_WEIGHT_BANK; b++) begin : gen_weight_sram
+            sram_1w1r #(
+                .DATA_W (BYTE_W), .DEPTH (L2_WEIGHT_DEPTH), .ADDR_W (L2_WEIGHT_AW)
+            ) u_ping_ram (
+                .clk_i   (clk_i),
+                .we_i    (ping_we[b]),
+                .waddr_i (dma_wgt_addr_i),
+                .wdata_i (dma_wgt_data_i[b]),
+                .raddr_i (agu_wgt_addr_i),
+                .rdata_o (ping_dout[b])
+            );
+
+            sram_1w1r #(
+                .DATA_W (BYTE_W), .DEPTH (L2_WEIGHT_DEPTH), .ADDR_W (L2_WEIGHT_AW)
+            ) u_pong_ram (
+                .clk_i   (clk_i),
+                .we_i    (pong_we[b]),
+                .waddr_i (dma_wgt_addr_i),
+                .wdata_i (dma_wgt_data_i[b]),
+                .raddr_i (agu_wgt_addr_i),
+                .rdata_o (pong_dout[b])
+            );
+        end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // PART 2: Read Path Logic (AGU Compute Streaming)
     // -------------------------------------------------------------------------
-    // Registered read operation with 1-cycle latency.
     always_ff @(posedge clk_i or negedge rst_async_n_i) begin : read_logic
         if (!rst_async_n_i) begin
             l2_weight_valid_o <= 1'b0;
@@ -97,12 +122,10 @@ module l2memory_weight_buffer (
                 for (int b = 0; b < L2_WEIGHT_BANK; b++) begin
                     // Row-level power isolation
                     if (row_mask_i[b]) begin
-                        // Read logic must be perfectly symmetric to the write path:
-                        // If DMA is writing to Ping, AGU must read from Pong.
                         if (pingpong_sel_i == 1'b1)
-                            l2_weight_data_o[b] <= pong_ram[b][agu_wgt_addr_i];
+                            l2_weight_data_o[b] <= pong_dout[b];
                         else
-                            l2_weight_data_o[b] <= ping_ram[b][agu_wgt_addr_i];
+                            l2_weight_data_o[b] <= ping_dout[b];
                     end else begin
                         l2_weight_data_o[b] <= '0;
                     end
@@ -111,6 +134,6 @@ module l2memory_weight_buffer (
                 l2_weight_we_o <= '0;
             end
         end
-    end : read_logic
+    end
 
 endmodule : l2memory_weight_buffer

@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-02 20:15:32
- * @LastEditTime: 2026-03-10 21:34:52
+ * @LastEditTime: 2026-04-13 10:53:31
  * @LastEditors: Qiao Zhang
  * @Description: Booth Encoder
  * @FilePath: /thesis/hardware/rtl/compute/pe/multiplication/booth_encoder.sv
@@ -17,7 +17,7 @@ module booth_encoder(
 );
 
     // A SRAM Bank for Storing the Mapping Relationship between Source Code and Booth Code
-    BoothCodeType_t maps [8] = '{
+    localparam BoothCodeType_t maps [8] = '{
         Times0,
         Times1,
         Times1,

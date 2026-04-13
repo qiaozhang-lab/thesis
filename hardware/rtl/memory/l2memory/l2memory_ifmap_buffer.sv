@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-26 19:03:22
- * @LastEditTime: 2026-04-05 15:56:53
+ * @LastEditTime: 2026-04-13 11:53:10
  * @LastEditors: Qiao Zhang
  * @Description: L2 Global Buffer for Bias values.
  *
@@ -55,9 +55,9 @@ module l2memory_ifmap_buffer (
     input  logic signed [BYTE_W-1:0]            dma_wdata_i [L2_IFMAP_BANK]
 );
 
-    // Physical SRAM Arrays
-    logic signed [BYTE_W-1:0] ram_a [L2_IFMAP_BANK][L2_IFMAP_DEPTH];
-    logic signed [BYTE_W-1:0] ram_b [L2_IFMAP_BANK][L2_IFMAP_DEPTH];
+    // SRAM Model Arrays Wires
+    logic signed [BYTE_W-1:0] ram_a_dout_wire [L2_IFMAP_BANK];
+    logic signed [BYTE_W-1:0] ram_b_dout_wire [L2_IFMAP_BANK];
 
     // Internal Signal Routing (Bank A/B muxed paths)
     logic [L2_IFMAP_BANK-1:0] ram_a_we,    ram_b_we;
@@ -105,10 +105,34 @@ module l2memory_ifmap_buffer (
     // -------------------------------------------------------------------------
     generate
         for (genvar b = 0; b < L2_IFMAP_BANK; b++) begin : gen_physical_banks
-            always_ff @(posedge clk_i) begin
-                if (ram_a_we[b]) ram_a[b][ram_a_waddr] <= ram_a_din[b];
-                if (ram_b_we[b]) ram_b[b][ram_b_waddr] <= ram_b_din[b];
-            end
+
+            // Instance Bank A
+            sram_1w1r #(
+                .DATA_W (BYTE_W),
+                .DEPTH  (L2_IFMAP_DEPTH),
+                .ADDR_W (L2_IFMAP_AW)
+            ) u_ram_a (
+                .clk_i   (clk_i),
+                .we_i    (ram_a_we[b]),
+                .waddr_i (ram_a_waddr),
+                .wdata_i (ram_a_din[b]),
+                .raddr_i (ram_a_raddr),
+                .rdata_o (ram_a_dout_wire[b])
+            );
+
+            // Instance Bank B
+            sram_1w1r #(
+                .DATA_W (BYTE_W),
+                .DEPTH  (L2_IFMAP_DEPTH),
+                .ADDR_W (L2_IFMAP_AW)
+            ) u_ram_b (
+                .clk_i   (clk_i),
+                .we_i    (ram_b_we[b]),
+                .waddr_i (ram_b_waddr),
+                .wdata_i (ram_b_din[b]),
+                .raddr_i (ram_b_raddr),
+                .rdata_o (ram_b_dout_wire[b])
+            );
         end
     endgenerate
 
@@ -136,8 +160,8 @@ module l2memory_ifmap_buffer (
 
             for (int b = 0; b < L2_IFMAP_BANK; b++) begin
                 // Read enable logic ensures power isolation at the bank level
-                if (ram_a_re[b]) ram_a_dout_q[b] <= ram_a[b][ram_a_raddr];
-                if (ram_b_re[b]) ram_b_dout_q[b] <= ram_b[b][ram_b_raddr];
+                if (ram_a_re[b]) ram_a_dout_q[b] <= ram_a_dout_wire[b];
+                if (ram_b_re[b]) ram_b_dout_q[b] <= ram_b_dout_wire[b];
             end
         end
     end

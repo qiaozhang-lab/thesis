@@ -46,6 +46,8 @@ module compute_top #(
     logic signed [ACC_W-1:0] array_drain_out [ARRAY_W];
     logic signed [INT_W-1:0] ppu_quant_out   [ARRAY_W];
     logic                    deskew_valid_in [ARRAY_W];
+    logic                    dout_east_ready  [ARRAY_H];
+    logic                    dout_south_ready [ARRAY_W];
 
     // -------------------------------------------------------------------------
     // Serial Bias Preloading FSM
@@ -102,6 +104,12 @@ module compute_top #(
         end
     endgenerate
 
+    // Assign 1 to the ready signals
+    always_comb begin
+        for (int i = 0; i < ARRAY_H; i++) dout_east_ready[i]  = 1'b1;
+        for (int i = 0; i < ARRAY_W; i++) dout_south_ready[i] = 1'b1;
+    end
+
     // -------------------------------------------------------------------------
     // Module 1: 16x16 Systolic Array Core
     // -------------------------------------------------------------------------
@@ -129,10 +137,10 @@ module compute_top #(
         // Boundary outputs (East/South) are unused in this subsystem top
         .dout_east_valid_o   (),
         .dout_east_data_o    (),
-        .dout_east_ready_i   ('{default: 1'b1}),
+        .dout_east_ready_i   (dout_east_ready),
         .dout_south_valid_o  (),
         .dout_south_data_o   (),
-        .dout_south_ready_i  ('{default: 1'b1}),
+        .dout_south_ready_i  (dout_south_ready),
 
         .drain_out_o         (array_drain_out)
     );

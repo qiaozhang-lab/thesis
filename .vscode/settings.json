@@ -11,6 +11,7 @@
     "./hardware/rtl/memory",
     "./hardware/rtl/memory/l1memory",
     "./hardware/rtl/memory/l2memory",
+    "./hardware/rtl/memory/sram_model",
     "./hardware/rtl/csu",
     "./hardware/rtl/csu/agu_l2",
     "./hardware/rtl/csu/agu_wb",

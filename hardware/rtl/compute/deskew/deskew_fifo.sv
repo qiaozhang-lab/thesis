@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-11 21:42:50
- * @LastEditTime: 2026-03-29 16:54:03
+ * @LastEditTime: 2026-04-13 14:32:13
  * @LastEditors: Qiao Zhang
  * @Description: De-skew FIFOs for writeback alignment compensation
  *               which are located at the bottom of the systolic arrays.
@@ -39,35 +39,49 @@ module deskew_fifo #(
     generate
         for (j = 0; j < ARRAY_W; j++) begin : gen_deskew_lanes
 
-            // Calculate static delay depth for column j
-            localparam int DELAY_DEPTH = ARRAY_W - 1 - j;
-
-            if (DELAY_DEPTH == 0) begin : gen_no_delay
-                // Last column (j = 15): Needs 0 delay, direct pass-through
+            if (j == ARRAY_W - 1) begin : gen_no_delay
+                // =========================================================
+                // Final Column (j = ARRAY_W-1): Zero Delay Path
+                // =========================================================
+                // The rightmost column requires no deskew delay and simply
+                // passes through the input signals directly to the output.
                 assign dout_data_o[j] = din_data_i[j];
-
-                // Since all columns are perfectly aligned at the output,
-                // we only need a single global valid signal derived from any column.
-                // We use the last column's valid as the global output valid.
                 assign dout_valid_o   = din_valid_i[j];
             end
             else begin : gen_shift_registers
-                // Create Shift Register Arrays for data and valid signals
-                logic signed [DATA_W-1:0]                   sr_data  [DELAY_DEPTH];
-                logic        [DELAY_DEPTH-1:0]              sr_valid ;
+                // =========================================================
+                // Deskew Delay Generation (Columns 0 through ARRAY_W-2)
+                // =========================================================
+                // The DELAY_DEPTH calculation is placed inside the 'else'
+                // block to ensure that Design Compiler does not attempt to
+                // evaluate it for j = ARRAY_W-1, which would result in a
+                // parameter value of zero and cause elaboration errors.
+                localparam int DELAY_DEPTH = (j == ARRAY_W - 1) ? 1 : (ARRAY_W - 1 - j);
 
+                // ---------------------------------------------------------
+                // Shift Register Storage Arrays
+                // ---------------------------------------------------------
+                // Each column implements a shift register chain to deskew
+                // the input data and valid signals.
+                logic signed [DATA_W-1:0] sr_data  [DELAY_DEPTH];  // Data shift chain
+                logic                     sr_valid [DELAY_DEPTH];  // Valid shift chain
+
+                // ---------------------------------------------------------
+                // Shift Register Logic (Asynchronous Reset)
+                // ---------------------------------------------------------
                 always_ff @(posedge clk_i or negedge rst_async_n_i) begin : shift_logic
                     if (!rst_async_n_i) begin
+                        // Reset all shift register stages to zero
                         for (int k = 0; k < DELAY_DEPTH; k++) begin
                             sr_data[k]  <= '0;
                             sr_valid[k] <= 1'b0;
                         end
                     end else begin
-                        // Stage 0 connects to the input
+                        // Stage 0 samples the incoming data from this column
                         sr_data[0]  <= din_data_i[j];
                         sr_valid[0] <= din_valid_i[j];
 
-                        // Shift data down the chain
+                        // Propagate data through subsequent stages
                         for (int k = 1; k < DELAY_DEPTH; k++) begin
                             sr_data[k]  <= sr_data[k-1];
                             sr_valid[k] <= sr_valid[k-1];
@@ -75,7 +89,11 @@ module deskew_fifo #(
                     end
                 end : shift_logic
 
-                // The output of this column is the tail of the shift register
+                // ---------------------------------------------------------
+                // Column Output Assignment
+                // ---------------------------------------------------------
+                // The deskewed output for this column is taken from the
+                // final stage of the shift register chain.
                 assign dout_data_o[j] = sr_data[DELAY_DEPTH-1];
             end
         end

@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-31 17:22:09
- * @LastEditTime: 2026-04-05 16:18:06
+ * @LastEditTime: 2026-04-13 11:44:35
  * @LastEditors: Qiao Zhang
  * @Description: L2 Output Feature Map (OFMap) Normalization Scratchpad.
  *
@@ -58,28 +58,51 @@ module l2memory_ofmap_buffer (
 );
 
     // -------------------------------------------------------------------------
-    // Physical Storage (16 Banks x 16 Words per Tile)
+    // SRAM Wire Connections
     // -------------------------------------------------------------------------
-    logic signed [BYTE_W-1:0] tile_a [L2_OFMAP_BANK][L2_OFMAP_DEPTH];
-    logic signed [BYTE_W-1:0] tile_b [L2_OFMAP_BANK][L2_OFMAP_DEPTH];
+    logic[L2_OFMAP_BANK-1:0]   tile_a_we, tile_b_we;
+    logic signed[BYTE_W-1:0]   tile_a_dout [L2_OFMAP_BANK];
+    logic signed[BYTE_W-1:0]   tile_b_dout [L2_OFMAP_BANK];
 
     // -------------------------------------------------------------------------
     // Producer Logic: Deterministic Write-Back
     // -------------------------------------------------------------------------
-    always_ff @(posedge clk_i) begin : producer_write
-        if (agu_wb_wr_en_i) begin
-            for (int b = 0; b < L2_OFMAP_BANK; b++) begin
-                // Fine-grained power optimization via operand isolation (masking)
-                if (wb_col_mask_i[b]) begin
-                    if (ofmap_pp_sel_i == 1'b0) begin
-                        tile_a[b][agu_wb_addr_i] <= agu_wb_data_i[b];
-                    end else begin
-                        tile_b[b][agu_wb_addr_i] <= agu_wb_data_i[b];
-                    end
-                end
-            end
+    always_comb begin : producer_write_enable
+        for (int b = 0; b < L2_OFMAP_BANK; b++) begin
+            // Fine-grained power optimization via operand isolation (masking)
+            tile_a_we[b] = agu_wb_wr_en_i && wb_col_mask_i[b] && (ofmap_pp_sel_i == 1'b0);
+            tile_b_we[b] = agu_wb_wr_en_i && wb_col_mask_i[b] && (ofmap_pp_sel_i == 1'b1);
         end
     end
+
+    // -------------------------------------------------------------------------
+    // Memory Instances
+    // -------------------------------------------------------------------------
+    generate
+        for (genvar b = 0; b < L2_OFMAP_BANK; b++) begin : gen_ofmap_sram
+            sram_1w1r #(
+                .DATA_W (BYTE_W), .DEPTH (L2_OFMAP_DEPTH), .ADDR_W (L2_OFMAP_AW)
+            ) u_tile_a (
+                .clk_i   (clk_i),
+                .we_i    (tile_a_we[b]),
+                .waddr_i (agu_wb_addr_i),
+                .wdata_i (agu_wb_data_i[b]),
+                .raddr_i (pool_dma_rd_addr_i),
+                .rdata_o (tile_a_dout[b])
+            );
+
+            sram_1w1r #(
+                .DATA_W (BYTE_W), .DEPTH (L2_OFMAP_DEPTH), .ADDR_W (L2_OFMAP_AW)
+            ) u_tile_b (
+                .clk_i   (clk_i),
+                .we_i    (tile_b_we[b]),
+                .waddr_i (agu_wb_addr_i),
+                .wdata_i (agu_wb_data_i[b]),
+                .raddr_i (pool_dma_rd_addr_i),
+                .rdata_o (tile_b_dout[b])
+            );
+        end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // Consumer Logic: Synchronous Read-Out (1-Cycle Latency)
@@ -95,9 +118,9 @@ module l2memory_ofmap_buffer (
             for (int b = 0; b < L2_OFMAP_BANK; b++) begin
                 // Selection Crossbar: Reads the cluster not currently being written
                 if (ofmap_pp_sel_i == 1'b0) begin
-                    rd_data_q[b] <= tile_b[b][pool_dma_rd_addr_i];
+                    rd_data_q[b] <= tile_b_dout[b];
                 end else begin
-                    rd_data_q[b] <= tile_a[b][pool_dma_rd_addr_i];
+                    rd_data_q[b] <= tile_a_dout[b];
                 end
             end
         end

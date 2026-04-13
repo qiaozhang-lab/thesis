@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-04-01 14:46:40
- * @LastEditTime: 2026-04-05 18:50:28
+ * @LastEditTime: 2026-04-12 16:47:14
  * @LastEditors: Qiao Zhang
  * @Description: This testbench performs a full-stack hardware-accelerated inference verification for
  *    the Seamless NPU Core. It simulates a complete LeNet-5-like pipeline, encompassing
@@ -569,7 +569,7 @@ module tb_core_top();
         watchdog(2ms, "DUT response timeout");
 
         $display("==================================================");
-        $display("[INFO] CONV1 -> CONV2 -> FC1 Simulation Started");
+        $display("[INFO] CONV1 -> CONV2 -> FC1 -> FC2 -> FC3 Simulation Started");
         $display("==================================================");
 
         // ================= CONV1 Phase =================
@@ -824,6 +824,10 @@ module tb_core_top();
         $display("[INFO] FC3 Phase Done. Full Network Inference Completed!");
 
         export_results();
+
+        // Execute the automated Scoreboard Check!
+        check_scoreboard();
+
         $finish;
     end
 
@@ -999,6 +1003,79 @@ module tb_core_top();
             end
         end
         $fclose(fd5);
+    endtask
+
+    // ====================================================================
+    // SCOREBOARD & VERIFICATION TASKS (NEW)
+    // ====================================================================
+    task automatic check_scoreboard();
+        $display("");
+        $display("==================================================");
+        $display("🏆 NPU SCOREBOARD : AUTOMATED BIT-LEVEL CHECK");
+        $display("==================================================");
+
+        // CONV1: 14x14 = 196 lines
+        compare_layer("CONV1", "tb_conv1_ofmap.hex", "../../hardware/rtl/init_files/conv1/conv1_ofmap.hex", 196);
+        // CONV2: 5x5 = 25 lines
+        compare_layer("CONV2", "tb_conv2_ofmap.hex", "../../hardware/rtl/init_files/conv2/conv2_ofmap.hex", 25);
+        // FC1: 120 lines
+        compare_layer("FC1",   "tb_fc1_ofmap.hex",   "../../hardware/rtl/init_files/fc/fc1_ofmap.hex", 120);
+        // FC2: 84 lines
+        compare_layer("FC2",   "tb_fc2_ofmap.hex",   "../../hardware/rtl/init_files/fc/fc2_ofmap.hex", 84);
+        // FC3: 10 lines
+        compare_layer("FC3",   "tb_fc3_ofmap.hex",   "../../hardware/rtl/init_files/fc/fc3_ofmap.hex", 10);
+
+        $display("==================================================");
+    endtask
+
+    task automatic compare_layer(
+        input string layer_name,
+        input string dut_file,
+        input string gld_file,
+        input int num_lines
+    );
+        int fd_dut, fd_gld;
+        int i, err_cnt;
+        logic [127:0] val_dut, val_gld; // Handles up to 128-bit hex lines natively
+        int r_dut, r_gld;
+
+        fd_dut = $fopen(dut_file, "r");
+        fd_gld = $fopen(gld_file, "r");
+
+        if (fd_dut == 0 || fd_gld == 0) begin
+            $display("[ERROR] %s: Cannot open files! DUT: %0d, GLD: %0d", layer_name, fd_dut, fd_gld);
+            if (fd_dut != 0) $fclose(fd_dut);
+            if (fd_gld != 0) $fclose(fd_gld);
+            return;
+        end
+
+        err_cnt = 0;
+        for (i = 0; i < num_lines; i++) begin
+            r_dut = $fscanf(fd_dut, "%h", val_dut);
+            r_gld = $fscanf(fd_gld, "%h", val_gld);
+
+            if (r_dut != 1 || r_gld != 1) begin
+                $display("[ERROR] %s: Reached unexpected EOF at line %0d", layer_name, i);
+                err_cnt++;
+                break;
+            end
+
+            if (val_dut !== val_gld) begin
+                if (err_cnt < 10) begin
+                    $display("[MISMATCH] %s Line %0d: Expected %h, Got %h", layer_name, i, val_gld, val_dut);
+                end
+                err_cnt++;
+            end
+        end
+
+        if (err_cnt == 0) begin
+            $display("[PASS] %s Verification Passed! (%0d lines strictly matched)", layer_name, num_lines);
+        end else begin
+            $display("[FAIL] %s Verification Failed with %0d errors.", layer_name, err_cnt);
+        end
+
+        $fclose(fd_dut);
+        $fclose(fd_gld);
     endtask
 
     // ====================================================================

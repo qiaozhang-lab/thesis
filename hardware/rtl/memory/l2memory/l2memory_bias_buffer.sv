@@ -1,7 +1,7 @@
 /**
  * @Author: Qiao Zhang
  * @Date: 2026-03-26 19:03:22
- * @LastEditTime: 2026-04-05 16:10:24
+ * @LastEditTime: 2026-04-13 11:44:02
  * @LastEditors: Qiao Zhang
  * @Description: L2 Global Buffer for Bias values.
  *
@@ -52,41 +52,63 @@ module l2memory_bias_buffer (
     output logic signed [WORD_W-1:0]    l2_bias_data_vec_o [L2_BIAS_BANK]
 );
 
-    // Memory Clusters (Ping and Pong banks)
-    logic signed [WORD_W-1:0] ping_ram [L2_BIAS_BANK][L2_BIAS_DEPTH];
-    logic signed [WORD_W-1:0] pong_ram [L2_BIAS_BANK][L2_BIAS_DEPTH];
+    // -------------------------------------------------------------------------
+    // SRAM Wire Connections
+    // -------------------------------------------------------------------------
+    logic [L2_BIAS_BANK-1:0]    ping_we, pong_we;
+    logic signed [WORD_W-1:0]   ping_dout [L2_BIAS_BANK];
+    logic signed [WORD_W-1:0]   pong_dout[L2_BIAS_BANK];
 
     // -------------------------------------------------------------------------
     // Memory Write Logic (DMA Side)
     // -------------------------------------------------------------------------
-    genvar b;
+    always_comb begin : write_enable_logic
+        for (int b = 0; b < L2_BIAS_BANK; b++) begin
+            // Write to Pong when AGU uses Ping (sel=0)
+            pong_we[b] = l2_bias_wr_en_i && (l2_bias_wr_bank_i == (L2_BIAS_BANK_AW)'(b)) && (bias_bank_sel_i == 1'b0);
+            // Write to Ping when AGU uses Pong (sel=1)
+            ping_we[b] = l2_bias_wr_en_i && (l2_bias_wr_bank_i == (L2_BIAS_BANK_AW)'(b)) && (bias_bank_sel_i == 1'b1);
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Memory Instances
+    // -------------------------------------------------------------------------
     generate
-        for (b = 0; b < L2_BIAS_BANK; b++) begin : gen_bias_write
-            always_ff @(posedge clk_i) begin
-                // Check if the current bank 'b' is being targeted by DMA
-                if (l2_bias_wr_en_i && (l2_bias_wr_bank_i == (L2_BIAS_BANK_AW)'(b))) begin
-                    if (bias_bank_sel_i == 1'b0) begin
-                        // DMA writes to Pong when AGU is using Ping
-                        pong_ram[b][l2_bias_wr_addr_i] <= l2_bias_wr_data_i;
-                    end else begin
-                        // DMA writes to Ping when AGU is using Pong
-                        ping_ram[b][l2_bias_wr_addr_i] <= l2_bias_wr_data_i;
-                    end
-                end
-            end
+        for (genvar b = 0; b < L2_BIAS_BANK; b++) begin : gen_bias_sram
+            sram_1w1r #(
+                .DATA_W (WORD_W), .DEPTH (L2_BIAS_DEPTH), .ADDR_W (L2_BIAS_AW)
+            ) u_ping_ram (
+                .clk_i   (clk_i),
+                .we_i    (ping_we[b]),
+                .waddr_i (l2_bias_wr_addr_i),
+                .wdata_i (l2_bias_wr_data_i),
+                .raddr_i (agu_bias_rd_addr_i),
+                .rdata_o (ping_dout[b])
+            );
+
+            sram_1w1r #(
+                .DATA_W (WORD_W), .DEPTH (L2_BIAS_DEPTH), .ADDR_W (L2_BIAS_AW)
+            ) u_pong_ram (
+                .clk_i   (clk_i),
+                .we_i    (pong_we[b]),
+                .waddr_i (l2_bias_wr_addr_i),
+                .wdata_i (l2_bias_wr_data_i),
+                .raddr_i (agu_bias_rd_addr_i),
+                .rdata_o (pong_dout[b])
+            );
         end
     endgenerate
 
     // -------------------------------------------------------------------------
-    // Memory Read Logic (AGU Side)
+    // Memory Read Logic (AGU Side) - Asynchronous Read-out
     // -------------------------------------------------------------------------
-    // Asynchronous read-out to provide immediate vector data to the compute core.
     always_comb begin : agu_vector_read
         for (int j = 0; j < L2_BIAS_BANK; j++) begin
             if (bias_bank_sel_i == 1'b0) begin
-                l2_bias_data_vec_o[j] = ping_ram[j][agu_bias_rd_addr_i];
+                l2_bias_data_vec_o[j] = ping_dout[j];
             end else begin
-                l2_bias_data_vec_o[j] = pong_ram[j][agu_bias_rd_addr_i];
+                l2_bias_data_vec_o[j] = pong_dout[j];
             end
         end
     end
